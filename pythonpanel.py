@@ -8,7 +8,13 @@ Designed for Linux Mint Cinnamon.
 
 import sys
 import os
+import json
+import re
 import shlex
+import signal
+import stat
+import tempfile
+import uuid
 from typing import Optional
 
 sys.dont_write_bytecode = True
@@ -33,12 +39,16 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
 
     APP_NAME = "PythonPanel"
     APP_VERSION = "2.2"
+    MAX_SESSION_TABS = 50
+    _DRAFT_NAME_RE = re.compile(r"^draft_[0-9]+_[0-9a-f]{8,32}\.txt$")
 
     def __init__(self, app, initial_files=None):
         super().__init__(application=app, title=self.APP_NAME)
         self.set_default_size(1080, 720)
         self.set_position(Gtk.WindowPosition.CENTER)
         self._stats_timeout_id = None
+        self._initializing = True
+        self._restoring_tabs = False
         self._load_session_state()
 
         # Set application & window icon for Cinnamon panel, alt-tab, and taskbar
@@ -61,7 +71,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         settings = Gtk.Settings.get_default()
         if settings:
             settings.set_property("gtk-application-prefer-dark-theme", True)
-        self.current_theme = "pythonpanel-neon"
+        self.current_theme = self._session_state.get("theme", "pythonpanel-neon")
         self._apply_dark_neon_theme()
 
         # UI Construction
@@ -72,8 +82,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
 
         self.connect("delete-event", self._on_delete_event)
 
-        # Open initial files, directories, or blank tab
-        self._initializing = True
+        # Open initial files, directories, or restore previous session documents
         self._has_explicit_project = False
         dir_to_open = None
         files_to_open = []
@@ -90,9 +99,25 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         if dir_to_open:
             self.open_project_folder(dir_to_open)
 
+        # If no project specified from arguments, restore last project before restoring session tabs
+        if not dir_to_open and not files_to_open:
+            if not self.project_sidebar.get_project_root() and self._session_state.get("last_project"):
+                last_p = self._session_state.get("last_project")
+                if isinstance(last_p, str) and os.path.isdir(last_p):
+                    self.project_sidebar.set_project_root(last_p)
+                    self._has_explicit_project = False
+
+        # Restore saved open documents from the previous session:
+        # - Full session restore when launched without CLI file/folder arguments
+        # - Unsaved-only restore when launched with CLI arguments so unsaved drafts are never lost
+        if not dir_to_open and not files_to_open:
+            self._restore_session_tabs(unsaved_only=False)
+        else:
+            self._restore_session_tabs(unsaved_only=True)
+
         for f in files_to_open:
             self.new_tab(f)
-            if not dir_to_open and not self.project_sidebar.get_project_root():
+            if not dir_to_open and not self._has_explicit_project:
                 parent_dir = os.path.dirname(f)
                 if os.path.isdir(parent_dir):
                     self.project_sidebar.set_project_root(parent_dir)
@@ -119,6 +144,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
 
         self.show_all()
         self.search_bar.set_reveal_child(False)
+        self._sync_active_editor_ui()
 
         # Apply saved or requested sidebar visibility (explicit folder open always shows sidebar)
         initial_sidebar_vis = True if dir_to_open else self._session_state.get("sidebar_visible", True)
@@ -126,8 +152,17 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         self._initializing = False
 
     def _get_config_dir(self) -> str:
-        d = os.path.expanduser("~/.config/pythonpanel")
-        os.makedirs(d, exist_ok=True)
+        env_dir = os.environ.get("PYTHONPANEL_CONFIG_DIR")
+        if env_dir and isinstance(env_dir, str) and "\x00" not in env_dir:
+            d = os.path.abspath(os.path.expanduser(env_dir))
+        else:
+            d = os.path.expanduser("~/.config/pythonpanel")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return d
+
+    def _get_drafts_dir(self) -> str:
+        d = os.path.join(self._get_config_dir(), "drafts")
+        os.makedirs(d, mode=0o700, exist_ok=True)
         return d
 
     def _load_session_state(self):
@@ -135,11 +170,18 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         self._session_state = {
             "sidebar_visible": True,
             "sidebar_position": 240,
-            "last_project": None
+            "last_project": None,
+            "active_tab": 0,
+            "open_tabs": [],
+            "show_line_numbers": True,
+            "word_wrap": True,
+            "theme": "pythonpanel-neon",
+            "font_family": "Monospace",
+            "font_size": 11,
         }
-        if os.path.isfile(path):
-            try:
-                import json
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 5 * 1024 * 1024:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
@@ -152,23 +194,334 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
                     last_p = data.get("last_project")
                     if isinstance(last_p, str) and "\x00" not in last_p and os.path.isdir(last_p):
                         self._session_state["last_project"] = os.path.abspath(last_p)
-            except Exception:
-                pass
+                    active_tab = data.get("active_tab")
+                    if isinstance(active_tab, int) and not isinstance(active_tab, bool) and active_tab >= 0:
+                        self._session_state["active_tab"] = active_tab
+                    raw_tabs = data.get("open_tabs")
+                    if isinstance(raw_tabs, list):
+                        self._session_state["open_tabs"] = [
+                            item for item in raw_tabs[:self.MAX_SESSION_TABS] if isinstance(item, dict)
+                        ]
+                    line_nums = data.get("show_line_numbers")
+                    if isinstance(line_nums, bool):
+                        self._session_state["show_line_numbers"] = line_nums
+                    wrap = data.get("word_wrap")
+                    if isinstance(wrap, bool):
+                        self._session_state["word_wrap"] = wrap
+                    theme = data.get("theme")
+                    if isinstance(theme, str) and "\x00" not in theme and 1 <= len(theme) <= 64:
+                        if GtkSource.StyleSchemeManager.get_default().get_scheme(theme):
+                            self._session_state["theme"] = theme
+                    ff = data.get("font_family")
+                    if isinstance(ff, str) and "\x00" not in ff and 1 <= len(ff) <= 80:
+                        self._session_state["font_family"] = RetinaEditor._sanitize_font_family(ff)
+                    fs = data.get("font_size")
+                    if isinstance(fs, int) and not isinstance(fs, bool):
+                        self._session_state["font_size"] = max(6, min(96, fs))
+        except Exception:
+            pass
         self._saved_sidebar_pos = self._session_state.get("sidebar_position", 240)
 
-    def _save_session_state(self):
-        path = os.path.join(self._get_config_dir(), "session.json")
+    def _read_draft_file(self, draft_name: str) -> Optional[str]:
+        if not isinstance(draft_name, str) or not self._DRAFT_NAME_RE.match(draft_name):
+            return None
+        draft_path = os.path.join(self._get_config_dir(), "drafts", draft_name)
         try:
-            import json
+            st = os.lstat(draft_path)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > RetinaEditor.MAX_FILE_SIZE_BYTES:
+                return None
+            with open(draft_path, "rb") as f:
+                raw = f.read(RetinaEditor.MAX_FILE_SIZE_BYTES + 1)
+            if len(raw) > RetinaEditor.MAX_FILE_SIZE_BYTES:
+                return None
+            return raw.replace(b"\x00", b"\xef\xbf\xbd").decode("utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def _write_draft_file(self, idx: int, text: str) -> str:
+        drafts_dir = self._get_drafts_dir()
+        encoded = (text or "").replace("\x00", "\ufffd").encode("utf-8")
+        if len(encoded) > RetinaEditor.MAX_FILE_SIZE_BYTES:
+            raise ValueError("Draft exceeds maximum editor size limit.")
+        draft_name = f"draft_{idx}_{uuid.uuid4().hex[:16]}.txt"
+        target_path = os.path.join(drafts_dir, draft_name)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_draft_", dir=drafts_dir)
+        fd_closed = False
+        try:
+            with os.fdopen(fd, "wb") as f:
+                fd_closed = True
+                f.write(encoded)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, target_path)
+            return draft_name
+        except Exception:
+            if not fd_closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+
+    @staticmethod
+    def _is_loadable_regular_file(path: str) -> bool:
+        try:
+            if not path or not isinstance(path, str) or "\x00" in path:
+                return False
+            st = os.stat(path)
+            return stat.S_ISREG(st.st_mode) and st.st_size <= RetinaEditor.MAX_FILE_SIZE_BYTES
+        except OSError:
+            return False
+
+    def _restore_session_tabs(self, unsaved_only: bool = False):
+        raw_tabs = self._session_state.get("open_tabs") or []
+        if not isinstance(raw_tabs, list) or not raw_tabs:
+            return
+
+        saved_active = self._session_state.get("active_tab", 0)
+        if not isinstance(saved_active, int) or isinstance(saved_active, bool):
+            saved_active = 0
+
+        target_editor_to_focus = None
+        self._restoring_tabs = True
+        try:
+            for idx, entry in enumerate(raw_tabs[:self.MAX_SESSION_TABS]):
+                if not isinstance(entry, dict):
+                    continue
+
+                raw_path = entry.get("file_path")
+                file_path = None
+                if isinstance(raw_path, str) and raw_path.strip() and "\x00" not in raw_path:
+                    cand = os.path.abspath(os.path.expanduser(raw_path))
+                    if not os.path.isdir(cand):
+                        file_path = cand
+
+                draft_name = entry.get("draft_file")
+                draft_text = self._read_draft_file(draft_name) if draft_name else None
+                is_unsaved = draft_text is not None
+
+                if unsaved_only and not is_unsaved:
+                    continue
+
+                if draft_name and draft_text is None and (not file_path or not self._is_loadable_regular_file(file_path)):
+                    continue
+
+                ed = None
+                if is_unsaved:
+                    if file_path and self._is_loadable_regular_file(file_path):
+                        ed = self.new_tab(file_path, reuse_empty=False, silent_error=True)
+                    if ed is None:
+                        ed = self.new_tab(None, reuse_empty=False, silent_error=True)
+                        if ed is not None and file_path:
+                            ed.file_path = file_path
+                            ed.set_syntax_from_filename(file_path)
+
+                    if ed is not None:
+                        enc = entry.get("encoding")
+                        if isinstance(enc, str) and enc.upper() in ("UTF-8", "LATIN-1", "CP1252"):
+                            ed.file_encoding = enc.upper()
+                        le = entry.get("line_ending")
+                        if isinstance(le, str) and le.upper() in ("LF", "CRLF"):
+                            ed.line_ending = le.upper()
+                        lang_id = entry.get("language_id")
+                        if not ed.file_path and isinstance(lang_id, str) and "\x00" not in lang_id:
+                            lang_obj = GtkSource.LanguageManager.get_default().get_language(lang_id)
+                            if lang_obj:
+                                ed.source_buffer.set_language(lang_obj)
+
+                        ed.apply_unsaved_draft(draft_text)
+                        self._update_tab_label(ed)
+                else:
+                    if file_path:
+                        if not self._is_loadable_regular_file(file_path):
+                            continue
+                        ed = self.new_tab(file_path, reuse_empty=False, silent_error=True)
+                    else:
+                        ed = self.new_tab(None, reuse_empty=False, silent_error=True)
+
+                if ed is None:
+                    continue
+
+                z_idx = entry.get("zoom_index")
+                if isinstance(z_idx, int) and not isinstance(z_idx, bool) and 0 <= z_idx < len(RetinaEditor.ZOOM_STEPS):
+                    if ed.zoom_index != z_idx:
+                        ed.zoom_index = z_idx
+                        ed.apply_retina_font()
+
+                c_line = entry.get("cursor_line", 1)
+                c_col = entry.get("cursor_col", 1)
+                if not isinstance(c_line, int) or isinstance(c_line, bool):
+                    c_line = 1
+                if not isinstance(c_col, int) or isinstance(c_col, bool):
+                    c_col = 1
+                ed.goto_line_col(max(1, c_line), max(1, c_col))
+
+                if idx == saved_active:
+                    target_editor_to_focus = ed
+        finally:
+            self._restoring_tabs = False
+
+        if not unsaved_only and self.notebook_tabs.get_n_pages() > 0:
+            if target_editor_to_focus is not None:
+                page_idx = self.notebook_tabs.page_num(target_editor_to_focus)
+                if page_idx != -1:
+                    self.notebook_tabs.set_current_page(page_idx)
+            else:
+                clamped = max(0, min(saved_active, self.notebook_tabs.get_n_pages() - 1))
+                self.notebook_tabs.set_current_page(clamped)
+
+    def _sync_active_editor_ui(self):
+        ed = self.get_current_editor()
+        if not ed:
+            return
+        self.search_bar.set_editor(ed)
+        self.update_title()
+        line, col = ed.get_cursor_position()
+        self.lbl_pos.set_text(f"Ln {line}, Col {col}")
+        self.lbl_encoding.set_text(f"{ed.file_encoding} | {ed.line_ending}")
+        self._schedule_stats_update(ed, immediate=True)
+        percent = ed.get_zoom_percent()
+        self.btn_zoom_reset.set_label(f"{percent}%")
+        self.lbl_zoom.set_text(f"Retina: {percent}%")
+        if ed.file_path and hasattr(self, "project_sidebar") and self.project_sidebar.get_project_root():
+            self.project_sidebar.highlight_file(ed.file_path)
+        ed.source_view.grab_focus()
+        GLib.idle_add(self._scroll_editor_to_cursor_idle, ed)
+
+    @staticmethod
+    def _scroll_editor_to_cursor_idle(ed):
+        try:
+            if ed and ed.source_view.get_realized():
+                ed.source_view.scroll_to_mark(ed.source_buffer.get_insert(), 0.2, False, 0.0, 0.0)
+        except Exception:
+            pass
+        return False
+
+    def _save_session_state(self, include_documents: bool = False) -> bool:
+        if getattr(self, "_initializing", False):
+            return True
+
+        cfg_dir = self._get_config_dir()
+        path = os.path.join(cfg_dir, "session.json")
+        created_drafts = []
+        referenced_drafts = set()
+        try:
+            cur_ed = self.get_current_editor() if hasattr(self, "notebook_tabs") else None
+            font_family = cur_ed.base_font_family if cur_ed else self._session_state.get("font_family", "Monospace")
+            font_size = cur_ed.base_font_size if cur_ed else self._session_state.get("font_size", 11)
+
+            if include_documents and hasattr(self, "notebook_tabs"):
+                open_tabs = []
+                n_pages = self.notebook_tabs.get_n_pages()
+                for i in range(min(n_pages, self.MAX_SESSION_TABS)):
+                    ed = self.notebook_tabs.get_nth_page(i)
+                    if not ed:
+                        continue
+                    if n_pages == 1 and not ed.file_path and ed.source_buffer.get_char_count() == 0:
+                        break
+
+                    text = ed.get_text()
+                    needs_draft = (
+                        (ed.file_path is None and len(text) > 0)
+                        or (ed.file_path is not None and (ed.is_modified() or not os.path.isfile(ed.file_path)))
+                    )
+                    if needs_draft:
+                        draft_name = self._write_draft_file(i, text)
+                        created_drafts.append(draft_name)
+                        referenced_drafts.add(draft_name)
+                        is_mod = True
+                    else:
+                        draft_name = None
+                        is_mod = False
+
+                    line, col = ed.get_cursor_position()
+                    lang = ed.source_buffer.get_language()
+                    open_tabs.append({
+                        "file_path": os.path.abspath(ed.file_path) if ed.file_path else None,
+                        "draft_file": draft_name,
+                        "is_modified": is_mod,
+                        "cursor_line": line,
+                        "cursor_col": col,
+                        "zoom_index": ed.zoom_index,
+                        "encoding": ed.file_encoding,
+                        "line_ending": ed.line_ending,
+                        "language_id": lang.get_id() if lang else None,
+                    })
+                active_tab = max(0, self.notebook_tabs.get_current_page()) if open_tabs else 0
+            else:
+                open_tabs = self._session_state.get("open_tabs", [])
+                active_tab = self._session_state.get("active_tab", 0)
+
             state = {
                 "sidebar_visible": self.project_sidebar.get_visible() if hasattr(self, 'project_sidebar') else True,
                 "sidebar_position": max(150, self.hpaned.get_position()) if hasattr(self, 'hpaned') and self.hpaned.get_position() > 50 else getattr(self, '_saved_sidebar_pos', 240),
-                "last_project": self.project_sidebar.get_project_root() if hasattr(self, 'project_sidebar') else None
+                "last_project": self.project_sidebar.get_project_root() if hasattr(self, 'project_sidebar') else None,
+                "active_tab": active_tab,
+                "open_tabs": open_tabs,
+                "show_line_numbers": self.btn_line_numbers.get_active() if hasattr(self, 'btn_line_numbers') else True,
+                "word_wrap": self.menu_wrap.get_active() if hasattr(self, 'menu_wrap') else True,
+                "theme": getattr(self, "current_theme", "pythonpanel-neon") or "pythonpanel-neon",
+                "font_family": font_family,
+                "font_size": font_size,
             }
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=2)
+
+            fd, tmp_path = tempfile.mkstemp(prefix=".tmp_session_", dir=cfg_dir)
+            fd_closed = False
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd_closed = True
+                    json.dump(state, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, path)
+            except Exception:
+                if not fd_closed:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+
+            self._session_state = state
+
+            if include_documents:
+                drafts_dir = os.path.join(cfg_dir, "drafts")
+                if os.path.isdir(drafts_dir):
+                    for existing in os.listdir(drafts_dir):
+                        if existing not in referenced_drafts and (
+                            self._DRAFT_NAME_RE.match(existing) or existing.startswith(".tmp_draft_")
+                        ):
+                            try:
+                                os.remove(os.path.join(drafts_dir, existing))
+                            except OSError:
+                                pass
+            return True
         except Exception:
-            pass
+            drafts_dir = os.path.join(cfg_dir, "drafts")
+            for dname in created_drafts:
+                try:
+                    os.remove(os.path.join(drafts_dir, dname))
+                except OSError:
+                    pass
+            return False
 
     def _apply_dark_neon_theme(self):
         """Apply sleek dark mode CSS with white text and neon blue accents across the UI."""
@@ -446,7 +799,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         # Line numbers toggle
         self.btn_line_numbers = Gtk.ToggleButton()
         self.btn_line_numbers.set_image(Gtk.Image.new_from_icon_name("format-indent-more-symbolic", Gtk.IconSize.BUTTON))
-        self.btn_line_numbers.set_active(True)
+        self.btn_line_numbers.set_active(self._session_state.get("show_line_numbers", True))
         self.btn_line_numbers.set_tooltip_text("Toggle Line Numbers")
         self.btn_line_numbers.connect("toggled", self._on_toggle_line_numbers)
         self.header.pack_end(self.btn_line_numbers)
@@ -603,7 +956,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
 
         # Word Wrap
         self.menu_wrap = Gtk.CheckMenuItem(label="Word Wrap")
-        self.menu_wrap.set_active(True)
+        self.menu_wrap.set_active(self._session_state.get("word_wrap", True))
         self.menu_wrap.connect("toggled", lambda w: self._set_all_word_wrap(w.get_active()))
         menu.append(self.menu_wrap)
 
@@ -623,18 +976,21 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         theme_menu = Gtk.Menu()
         manager = GtkSource.StyleSchemeManager.get_default()
         group = []
-        neon_radio = None
+        active_radio = None
+        target_scheme = getattr(self, "current_theme", "pythonpanel-neon") or "pythonpanel-neon"
         for s_id in manager.get_scheme_ids():
             scheme_obj = manager.get_scheme(s_id)
             title = scheme_obj.get_name() if scheme_obj else s_id
             radio = Gtk.RadioMenuItem(group=group[0] if group else None, label=title)
             group.append(radio)
-            if s_id == 'pythonpanel-neon':
-                neon_radio = radio
+            if s_id == target_scheme:
+                active_radio = radio
+            elif s_id == 'pythonpanel-neon' and active_radio is None:
+                active_radio = radio
             radio.connect("toggled", self._on_theme_selected, s_id)
             theme_menu.append(radio)
-        if neon_radio:
-            neon_radio.set_active(True)
+        if active_radio:
+            active_radio.set_active(True)
         item_theme.set_submenu(theme_menu)
         menu.append(item_theme)
 
@@ -737,7 +1093,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
     # --------------------------------------------------------------------------
     # Tab Management
     # --------------------------------------------------------------------------
-    def new_tab(self, file_path=None):
+    def new_tab(self, file_path=None, reuse_empty: bool = True, silent_error: bool = False):
         """Create and append a new document tab with a RetinaEditor, or focus if already open."""
         if file_path:
             abs_path = os.path.abspath(os.path.expanduser(file_path))
@@ -748,7 +1104,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
                     return existing
 
             # Reuse single untouched Untitled tab if present
-            if self.notebook_tabs.get_n_pages() == 1:
+            if reuse_empty and self.notebook_tabs.get_n_pages() == 1:
                 first_ed = self.notebook_tabs.get_nth_page(0)
                 if not first_ed.file_path and not first_ed.is_modified() and first_ed.source_buffer.get_char_count() == 0:
                     try:
@@ -761,23 +1117,34 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
                         self.update_title()
                         self._schedule_stats_update(first_ed, immediate=True)
                         if hasattr(self, 'project_sidebar'):
-                            if not getattr(self, '_has_explicit_project', False) or not self.project_sidebar.get_project_root():
+                            if (
+                                not getattr(self, '_restoring_tabs', False)
+                                and not getattr(self, '_has_explicit_project', False)
+                            ) or not self.project_sidebar.get_project_root():
                                 p_dir = os.path.dirname(os.path.abspath(first_ed.file_path))
                                 if os.path.isdir(p_dir):
                                     self.project_sidebar.set_project_root(p_dir)
                             if self.project_sidebar.get_project_root():
                                 self.project_sidebar.highlight_file(first_ed.file_path)
+                        if not getattr(self, "_initializing", False):
+                            self._save_session_state(include_documents=True)
                         return first_ed
                     except Exception as e:
-                        self._show_error(f"Could not open file:\n{e}")
-                        return first_ed
+                        if not silent_error:
+                            self._show_error(f"Could not open file:\n{e}")
+                        return None if silent_error else first_ed
 
         try:
             editor = RetinaEditor(file_path=file_path)
         except Exception as e:
-            self._show_error(f"Could not open file:\n{e}")
+            if not silent_error:
+                self._show_error(f"Could not open file:\n{e}")
             return None
 
+        fam = self._session_state.get("font_family", "Monospace")
+        sz = self._session_state.get("font_size", 11)
+        if (fam, sz) != ("Monospace", 11):
+            editor.set_font_family_and_size(fam, sz)
         if hasattr(self, 'current_theme') and self.current_theme:
             editor.set_theme(self.current_theme)
         if hasattr(self, 'btn_line_numbers'):
@@ -812,12 +1179,18 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         self._schedule_stats_update(editor, immediate=True)
 
         if editor and editor.file_path and hasattr(self, 'project_sidebar'):
-            if not getattr(self, '_has_explicit_project', False) or not self.project_sidebar.get_project_root():
+            if (
+                not getattr(self, '_restoring_tabs', False)
+                and not getattr(self, '_has_explicit_project', False)
+            ) or not self.project_sidebar.get_project_root():
                 p_dir = os.path.dirname(os.path.abspath(editor.file_path))
                 if os.path.isdir(p_dir):
                     self.project_sidebar.set_project_root(p_dir)
             if self.project_sidebar.get_project_root():
                 self.project_sidebar.highlight_file(editor.file_path)
+
+        if file_path and not getattr(self, "_initializing", False):
+            self._save_session_state(include_documents=True)
 
         return editor
 
@@ -870,6 +1243,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
             self.new_tab()
         else:
             self.update_title()
+        self._save_session_state(include_documents=True)
 
     def _on_tab_switched(self, notebook, page, page_num):
         editor = page if isinstance(page, RetinaEditor) else self.get_current_editor()
@@ -1177,6 +1551,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         if hasattr(self, 'project_sidebar'):
             self.project_sidebar.refresh()
             self.project_sidebar.highlight_file(path)
+        self._save_session_state(include_documents=True)
 
     def _update_tab_label(self, editor):
         page_num = self.notebook_tabs.page_num(editor)
@@ -1290,6 +1665,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
                 self._update_tab_label(ed)
                 if ed == self.get_current_editor():
                     self.update_title()
+        self._save_session_state(include_documents=True)
 
     def _on_tree_file_deleted(self, deleted_path: str):
         """Close editor tab if its underlying file was deleted in the tree."""
@@ -1406,10 +1782,12 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         show = btn.get_active()
         for i in range(self.notebook_tabs.get_n_pages()):
             self.notebook_tabs.get_nth_page(i).set_show_line_numbers(show)
+        self._save_session_state(include_documents=False)
 
     def _set_all_word_wrap(self, wrap):
         for i in range(self.notebook_tabs.get_n_pages()):
             self.notebook_tabs.get_nth_page(i).set_word_wrap(wrap)
+        self._save_session_state(include_documents=False)
 
     def _on_theme_selected(self, radio_item, scheme_id):
         if radio_item.get_active():
@@ -1417,6 +1795,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
             if hasattr(self, 'notebook_tabs'):
                 for i in range(self.notebook_tabs.get_n_pages()):
                     self.notebook_tabs.get_nth_page(i).set_theme(scheme_id)
+            self._save_session_state(include_documents=False)
 
     def on_goto_line(self):
         ed = self.get_current_editor()
@@ -1451,6 +1830,7 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
             sz = desc.get_size() // Pango.SCALE
             for i in range(self.notebook_tabs.get_n_pages()):
                 self.notebook_tabs.get_nth_page(i).set_font_family_and_size(fam, sz)
+            self._save_session_state(include_documents=False)
         dialog.destroy()
 
     def on_retina_info(self):
@@ -1504,35 +1884,39 @@ class PythonPanelWindow(Gtk.ApplicationWindow):
         dialog.destroy()
 
     def _on_delete_event(self, widget, event):
-        # Check all tabs for unsaved changes
-        for i in range(self.notebook_tabs.get_n_pages()):
-            ed = self.notebook_tabs.get_nth_page(i)
-            if ed.is_modified():
-                self.notebook_tabs.set_current_page(i)
-                fname = os.path.basename(ed.file_path) if ed.file_path else "Untitled"
-                dialog = Gtk.MessageDialog(
-                    transient_for=self,
-                    flags=0,
-                    message_type=Gtk.MessageType.WARNING,
-                    buttons=Gtk.ButtonsType.NONE,
-                    text=f"Save changes to \"{fname}\" before quitting?"
-                )
-                dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-                dialog.add_button("Discard", Gtk.ResponseType.NO)
-                dialog.add_button("Save", Gtk.ResponseType.YES)
-                resp = dialog.run()
-                dialog.destroy()
+        # Automatically persist all open documents and unsaved drafts for the next session
+        saved_ok = self._save_session_state(include_documents=True)
 
-                if resp == Gtk.ResponseType.YES:
-                    if not self.on_save(ed):
+        # Safety fallback: only prompt if persisting session drafts failed (e.g. disk full)
+        if not saved_ok:
+            for i in range(self.notebook_tabs.get_n_pages()):
+                ed = self.notebook_tabs.get_nth_page(i)
+                if ed.is_modified():
+                    self.notebook_tabs.set_current_page(i)
+                    fname = os.path.basename(ed.file_path) if ed.file_path else "Untitled"
+                    dialog = Gtk.MessageDialog(
+                        transient_for=self,
+                        flags=0,
+                        message_type=Gtk.MessageType.WARNING,
+                        buttons=Gtk.ButtonsType.NONE,
+                        text=f"Could not save session state. Save changes to \"{fname}\" before quitting?"
+                    )
+                    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+                    dialog.add_button("Discard", Gtk.ResponseType.NO)
+                    dialog.add_button("Save", Gtk.ResponseType.YES)
+                    resp = dialog.run()
+                    dialog.destroy()
+
+                    if resp == Gtk.ResponseType.YES:
+                        if not self.on_save(ed):
+                            return True
+                    elif resp != Gtk.ResponseType.NO:
                         return True
-                elif resp != Gtk.ResponseType.NO:
-                    return True
+            self._save_session_state(include_documents=False)
 
         # Stop any active background script runner before quitting
         if hasattr(self, 'panel') and self.panel.runner.is_running:
             self.panel.runner.stop()
-        self._save_session_state()
         return False
 
 
@@ -1543,6 +1927,24 @@ class PythonPanelApp(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.NON_UNIQUE
         )
         self.files_to_open = []
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_termination_signal)
+            except Exception:
+                pass
+
+    def _on_termination_signal(self):
+        for win in list(self.get_windows()):
+            if isinstance(win, PythonPanelWindow):
+                try:
+                    win._save_session_state(include_documents=True)
+                    if hasattr(win, "panel") and win.panel.runner.is_running:
+                        win.panel.runner.stop()
+                except Exception:
+                    pass
+                win.destroy()
+        self.quit()
+        return False
 
     def do_activate(self):
         win = PythonPanelWindow(self, initial_files=self.files_to_open)

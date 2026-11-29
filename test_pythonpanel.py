@@ -5,11 +5,18 @@ Tests interactive REPL, system interpreter execution, advanced editing operation
 retina zoom scaling, and desktop asset integrity.
 """
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+
+# Isolate test suite from the user's real ~/.config/pythonpanel session
+_TEST_CONFIG_DIR = tempfile.mkdtemp(prefix="pythonpanel_test_cfg_")
+os.environ["PYTHONPANEL_CONFIG_DIR"] = _TEST_CONFIG_DIR
+atexit.register(lambda: shutil.rmtree(_TEST_CONFIG_DIR, ignore_errors=True))
 import threading
 import unittest
 import xml.etree.ElementTree as ET
@@ -645,6 +652,210 @@ class TestSecurityAndIntegrityHardening(unittest.TestCase):
             self.assertLessEqual(panel.console_buffer.get_char_count(), 1000)
         finally:
             PythonWorkspacePanel.MAX_CONSOLE_CHARS = orig_max
+
+
+class TestSessionDocumentPersistence(unittest.TestCase):
+    """Test saving and restoring open documents, unsaved edits, and Untitled drafts across sessions."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="pythonpanel_sess_test_")
+        self.cfg_dir = os.path.join(self.tmp_dir, "config")
+        os.makedirs(self.cfg_dir, exist_ok=True)
+        self._prev_cfg = os.environ.get("PYTHONPANEL_CONFIG_DIR")
+        os.environ["PYTHONPANEL_CONFIG_DIR"] = self.cfg_dir
+
+    def tearDown(self):
+        if self._prev_cfg is not None:
+            os.environ["PYTHONPANEL_CONFIG_DIR"] = self._prev_cfg
+        else:
+            os.environ.pop("PYTHONPANEL_CONFIG_DIR", None)
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_untitled_document_saved_and_restored_across_sessions(self):
+        from gi.repository import Gdk
+        if Gdk.Display.get_default() is None:
+            self.skipTest("Requires active display")
+
+        from pythonpanel import PythonPanelWindow
+
+        # Session 1: Type code in Untitled, zoom in, place cursor, and close program
+        win1 = PythonPanelWindow(app=None)
+        try:
+            ed1 = win1.get_current_editor()
+            ed1.source_buffer.set_text("def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n")
+            ed1.goto_line_col(2, 12)
+            ed1.zoom_in()
+            expected_zoom = ed1.get_zoom_percent()
+            self.assertTrue(ed1.is_modified())
+            self.assertIsNone(ed1.file_path)
+
+            # Closing window must return False (allow close) without blocking on a save dialog
+            aborted = win1._on_delete_event(win1, None)
+            self.assertFalse(aborted)
+        finally:
+            win1.destroy()
+
+        # Session 2: Reopen PythonPanel and verify exact text, cursor, zoom, and modified marker
+        win2 = PythonPanelWindow(app=None)
+        try:
+            self.assertEqual(win2.notebook_tabs.get_n_pages(), 1)
+            ed2 = win2.get_current_editor()
+            self.assertIsNone(ed2.file_path)
+            self.assertEqual(ed2.get_text(), "def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n")
+            self.assertTrue(ed2.is_modified())
+            self.assertEqual(ed2.get_cursor_position(), (2, 12))
+            self.assertEqual(ed2.get_zoom_percent(), expected_zoom)
+            self.assertIn("Untitled", win2.get_title())
+
+            # Closing Session 2 without edits must still preserve the Untitled document for Session 3
+            self.assertFalse(win2._on_delete_event(win2, None))
+        finally:
+            win2.destroy()
+
+        # Session 3: Verify Untitled document persists across multiple consecutive sessions
+        win3 = PythonPanelWindow(app=None)
+        try:
+            ed3 = win3.get_current_editor()
+            self.assertIn("fib(n - 1)", ed3.get_text())
+            self.assertTrue(ed3.is_modified())
+        finally:
+            win3.destroy()
+
+    def test_multi_tab_saved_and_modified_files_restored(self):
+        from gi.repository import Gdk
+        if Gdk.Display.get_default() is None:
+            self.skipTest("Requires active display")
+
+        from pythonpanel import PythonPanelWindow
+
+        file_a = os.path.join(self.tmp_dir, "alpha.py")
+        file_b = os.path.join(self.tmp_dir, "beta.py")
+        with open(file_a, "w", encoding="utf-8") as f:
+            f.write("ALPHA = 1\n")
+        with open(file_b, "w", encoding="utf-8") as f:
+            f.write("BETA = 2\n")
+
+        # Session 1: Open alpha.py (clean), beta.py (unsaved edits), and an Untitled tab; focus beta.py
+        win1 = PythonPanelWindow(app=None)
+        try:
+            ed_a = win1.new_tab(file_a)
+            ed_b = win1.new_tab(file_b)
+            end_it = ed_b.source_buffer.get_end_iter()
+            ed_b.source_buffer.insert(end_it, "BETA_UNSAVED = 99\n")
+            ed_b.goto_line_col(2, 5)
+
+            ed_u = win1.new_tab()
+            ed_u.source_buffer.set_text("# scratchpad\n")
+
+            # Switch active tab back to beta.py (index 1)
+            win1.notebook_tabs.set_current_page(1)
+            self.assertFalse(win1._on_delete_event(win1, None))
+        finally:
+            win1.destroy()
+
+        # On-disk beta.py remains untouched until user explicitly saves
+        with open(file_b, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "BETA = 2\n")
+
+        # Session 2: Verify all 3 tabs, active tab focus, unsaved edits, undo, and draft cleanup on save
+        win2 = PythonPanelWindow(app=None)
+        try:
+            self.assertEqual(win2.notebook_tabs.get_n_pages(), 3)
+            self.assertEqual(win2.notebook_tabs.get_current_page(), 1)
+
+            restored_a = win2.notebook_tabs.get_nth_page(0)
+            restored_b = win2.notebook_tabs.get_nth_page(1)
+            restored_u = win2.notebook_tabs.get_nth_page(2)
+
+            self.assertEqual(restored_a.file_path, file_a)
+            self.assertFalse(restored_a.is_modified())
+            self.assertEqual(restored_a.get_text(), "ALPHA = 1\n")
+
+            self.assertEqual(restored_b.file_path, file_b)
+            self.assertTrue(restored_b.is_modified())
+            self.assertEqual(restored_b.get_text(), "BETA = 2\nBETA_UNSAVED = 99\n")
+            self.assertEqual(restored_b.get_cursor_position(), (2, 5))
+            self.assertTrue(restored_b.source_buffer.can_undo())
+
+            self.assertIsNone(restored_u.file_path)
+            self.assertTrue(restored_u.is_modified())
+            self.assertEqual(restored_u.get_text(), "# scratchpad\n")
+
+            # Saving beta.py writes changes to disk and cleans up its obsolete draft
+            self.assertTrue(win2.on_save(restored_b))
+            self.assertFalse(restored_b.is_modified())
+            with open(file_b, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "BETA = 2\nBETA_UNSAVED = 99\n")
+            drafts_dir = os.path.join(self.cfg_dir, "drafts")
+            self.assertEqual(len(os.listdir(drafts_dir)), 1)  # Only Untitled's draft remains
+        finally:
+            win2.destroy()
+
+    def test_cli_file_open_preserves_unsaved_drafts(self):
+        from gi.repository import Gdk
+        if Gdk.Display.get_default() is None:
+            self.skipTest("Requires active display")
+
+        from pythonpanel import PythonPanelWindow
+
+        cli_file = os.path.join(self.tmp_dir, "opened_from_cli.py")
+        with open(cli_file, "w", encoding="utf-8") as f:
+            f.write("print('from cli')\n")
+
+        win1 = PythonPanelWindow(app=None)
+        try:
+            win1.get_current_editor().source_buffer.set_text("unsaved_important_work = True\n")
+            self.assertFalse(win1._on_delete_event(win1, None))
+        finally:
+            win1.destroy()
+
+        win2 = PythonPanelWindow(app=None, initial_files=[cli_file])
+        try:
+            self.assertEqual(win2.notebook_tabs.get_n_pages(), 2)
+            self.assertEqual(win2.get_current_editor().file_path, cli_file)
+            unsaved_tab = win2.notebook_tabs.get_nth_page(0)
+            self.assertIsNone(unsaved_tab.file_path)
+            self.assertEqual(unsaved_tab.get_text(), "unsaved_important_work = True\n")
+        finally:
+            win2.destroy()
+
+    def test_session_draft_traversal_and_symlink_rejection(self):
+        from gi.repository import Gdk
+        if Gdk.Display.get_default() is None:
+            self.skipTest("Requires active display")
+
+        import json
+        from pythonpanel import PythonPanelWindow
+
+        secret_file = os.path.join(self.tmp_dir, "secret.txt")
+        with open(secret_file, "w", encoding="utf-8") as f:
+            f.write("TOP_SECRET_DATA")
+
+        drafts_dir = os.path.join(self.cfg_dir, "drafts")
+        os.makedirs(drafts_dir, exist_ok=True)
+        symlink_draft = os.path.join(drafts_dir, "draft_0_deadbeef12345678.txt")
+        os.symlink(secret_file, symlink_draft)
+        fifo_draft = os.path.join(drafts_dir, "draft_1_deadbeef12345678.txt")
+        os.mkfifo(fifo_draft)
+
+        hostile_session = {
+            "active_tab": 0,
+            "open_tabs": [
+                {"file_path": None, "draft_file": "../../secret.txt", "is_modified": True},
+                {"file_path": None, "draft_file": "draft_0_deadbeef12345678.txt", "is_modified": True},
+                {"file_path": None, "draft_file": "draft_1_deadbeef12345678.txt", "is_modified": True},
+            ],
+        }
+        with open(os.path.join(self.cfg_dir, "session.json"), "w", encoding="utf-8") as f:
+            json.dump(hostile_session, f)
+
+        win = PythonPanelWindow(app=None)
+        try:
+            self.assertEqual(win.notebook_tabs.get_n_pages(), 1)
+            self.assertEqual(win.get_current_editor().get_text(), "")
+            self.assertNotIn("TOP_SECRET_DATA", win.get_current_editor().get_text())
+        finally:
+            win.destroy()
 
 
 if __name__ == '__main__':

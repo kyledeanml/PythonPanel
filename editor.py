@@ -701,6 +701,30 @@ class RetinaEditor(Gtk.ScrolledWindow):
     def is_modified(self) -> bool:
         return self._is_modified
 
+    def set_modified(self, modified: bool):
+        """Explicitly set modification state and notify listeners."""
+        self._is_modified = bool(modified)
+        self.source_buffer.set_modified(self._is_modified)
+        self.emit("content-modified", self._is_modified)
+
+    def apply_unsaved_draft(self, text: str):
+        """Restore unsaved session draft text while keeping undo back to disk content when backed by a file."""
+        clean_text = (text or "").replace("\x00", "\ufffd")
+        if self.file_path and os.path.isfile(self.file_path):
+            if self.get_text() != clean_text:
+                buf = self.source_buffer
+                buf.begin_user_action()
+                try:
+                    start, end = buf.get_bounds()
+                    buf.delete(start, end)
+                    buf.insert(buf.get_start_iter(), clean_text)
+                finally:
+                    buf.end_user_action()
+        else:
+            self.set_text(clean_text, undoable=False)
+        self._stats_dirty = True
+        self.set_modified(True)
+
     def get_text(self) -> str:
         buf = self.source_buffer
         start, end = buf.get_bounds()
