@@ -4,7 +4,7 @@
   <img src="pythonpanel.svg" alt="PythonPanel Logo" width="160" height="160">
 </p>
 
-A fast, modern Python IDE and code editor with **Retina Vision** (HiDPI dynamic font scaling, subpixel anti-aliasing), **Line Numbers**, **Multi-Tab Document Editing**, **Interactive Python Shell**, and **System Base Python Interpreter Execution**, built natively for **Linux Mint Cinnamon** using Python 3, GTK 3, and GtkSourceView 4.
+A fast, modern Python IDE and code editor with **Retina Vision** (HiDPI dynamic font scaling), **Line Numbers**, **Multi-Tab Document Editing**, **Interactive Python Shell**, and **System Base Python Interpreter Execution**, ported natively to **Windows 11** using Python 3.12 and PySide6.
 
 ---
 

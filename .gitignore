@@ -7,3 +7,8 @@ __pycache__/
 *.swp
 *~
 bin/
+build/
+dist/
+build_payload/
+*.spec
+.vscode/

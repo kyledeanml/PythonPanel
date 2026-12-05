@@ -54,7 +54,7 @@ class InterpreterManager:
     _active_interpreter = None
     _version_cache = {}
 
-    _VALID_INTERP_RE = re.compile(r"^(python|pypy)(\d+(\.\d+)*)?([a-z0-9._-]*)?$", re.IGNORECASE)
+    _VALID_INTERP_RE = re.compile(r"^(python|pypy)(\d+(\.\d+)*)?([a-z0-9._-]*)?(\.exe)?$", re.IGNORECASE)
 
     @classmethod
     def _is_valid_python_binary(cls, real_path: str) -> bool:
@@ -63,13 +63,17 @@ class InterpreterManager:
             return False
         try:
             st = os.stat(real_path)
-            if not stat.S_ISREG(st.st_mode) or not os.access(real_path, os.X_OK):
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if sys.platform != "win32" and not os.access(real_path, os.X_OK):
                 return False
         except OSError:
             return False
 
         base = os.path.basename(real_path)
         if not cls._VALID_INTERP_RE.match(base):
+            return False
+        if sys.platform == "win32" and not base.lower().endswith(".exe"):
             return False
         return True
 
@@ -80,33 +84,96 @@ class InterpreterManager:
             return None
         expanded = os.path.abspath(os.path.expanduser(path))
         if os.path.isdir(expanded):
-            for sub in ("python", "python3", os.path.join("bin", "python3"), os.path.join("bin", "python")):
+            if sys.platform == "win32":
+                sub_cands = (
+                    "python.exe",
+                    "python3.exe",
+                    os.path.join("Scripts", "python.exe"),
+                    os.path.join("Scripts", "python3.exe"),
+                )
+            else:
+                sub_cands = ("python", "python3", os.path.join("bin", "python3"), os.path.join("bin", "python"))
+            for sub in sub_cands:
                 cand = os.path.join(expanded, sub)
-                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                if os.path.isfile(cand):
                     real = os.path.realpath(cand)
                     if cls._is_valid_python_binary(real):
                         return real
             return None
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+        if os.path.isfile(expanded):
             real = os.path.realpath(expanded)
             if cls._is_valid_python_binary(real):
                 return real
         return None
 
     @classmethod
+    def _get_configured_default_interpreter(cls):
+        """Read configured default interpreter from env, config.json, or Windows registry."""
+        env_interp = os.environ.get("PYTHONPANEL_DEFAULT_INTERPRETER")
+        if env_interp:
+            resolved = cls._resolve_binary(env_interp)
+            if resolved:
+                return resolved
+
+        if sys.platform == "win32":
+            cfg_dir = os.environ.get("PYTHONPANEL_CONFIG_DIR") or os.path.join(
+                os.environ.get("APPDATA", os.path.expanduser("~")), "PythonPanel"
+            )
+        else:
+            cfg_dir = os.environ.get("PYTHONPANEL_CONFIG_DIR") or os.path.expanduser("~/.config/pythonpanel")
+
+        cfg_path = os.path.join(cfg_dir, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data.get("default_interpreter"):
+                    resolved = cls._resolve_binary(data["default_interpreter"])
+                    if resolved:
+                        return resolved
+            except Exception:
+                pass
+
+        if sys.platform == "win32":
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\PythonPanel") as key:
+                    val, _ = winreg.QueryValueEx(key, "DefaultInterpreter")
+                    resolved = cls._resolve_binary(val)
+                    if resolved:
+                        return resolved
+            except Exception:
+                pass
+        return None
+
+    @classmethod
     def get_default_interpreter(cls) -> str:
-        candidates = [
-            os.path.expanduser("~/.local/bin/python3"),
-            "/usr/local/bin/Python-3.12.16/python",
-            shutil.which("python3"),
-            sys.executable,
-            "/usr/bin/python3",
-        ]
+        configured = cls._get_configured_default_interpreter()
+        if configured:
+            return configured
+
+        if sys.platform == "win32":
+            local_app = os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local"))
+            candidates = [
+                os.path.join(local_app, "Programs", "Python", "Python312", "python.exe"),
+                shutil.which("python"),
+                shutil.which("python3"),
+            ]
+            if not getattr(sys, "frozen", False):
+                candidates.append(sys.executable)
+        else:
+            candidates = [
+                os.path.expanduser("~/.local/bin/python3"),
+                "/usr/local/bin/Python-3.12.16/python",
+                shutil.which("python3"),
+                sys.executable if not getattr(sys, "frozen", False) else None,
+                "/usr/bin/python3",
+            ]
         for c in candidates:
             resolved = cls._resolve_binary(c)
             if resolved:
                 return resolved
-        return sys.executable or "/usr/bin/python3"
+        return sys.executable if not getattr(sys, "frozen", False) else "python.exe"
 
     @classmethod
     def get_active_interpreter(cls) -> str:
@@ -150,25 +217,51 @@ class InterpreterManager:
 
     @classmethod
     def detect_system_interpreters(cls) -> list:
-        """Scan standard Linux paths for installed Python interpreters."""
+        """Scan standard OS paths for installed Python interpreters."""
         found = []
-        candidates = [
-            os.path.expanduser("~/.local/bin/python3"),
-            "/usr/local/bin/Python-3.12.16/python",
-            "/usr/bin/python3",
-            "/usr/bin/python3.12",
-            "/usr/bin/python3.11",
-            "/usr/bin/python3.10",
-            shutil.which("python3"),
-            sys.executable,
-        ]
+        candidates = []
+        if sys.platform == "win32":
+            configured = cls._get_configured_default_interpreter()
+            if configured:
+                candidates.append(configured)
+            local_app = os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local"))
+            prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+            for base_dir in (
+                os.path.join(local_app, "Programs", "Python"),
+                prog_files,
+                r"C:\\",
+            ):
+                if os.path.isdir(base_dir):
+                    try:
+                        for entry in os.scandir(base_dir):
+                            if entry.is_dir() and entry.name.lower().startswith("python"):
+                                candidates.append(os.path.join(entry.path, "python.exe"))
+                    except OSError:
+                        pass
+            for w in ("python", "python3", "python3.12"):
+                p = shutil.which(w)
+                if p:
+                    candidates.append(p)
+            if not getattr(sys, "frozen", False):
+                candidates.append(sys.executable)
+        else:
+            candidates = [
+                os.path.expanduser("~/.local/bin/python3"),
+                "/usr/local/bin/Python-3.12.16/python",
+                "/usr/bin/python3",
+                "/usr/bin/python3.12",
+                "/usr/bin/python3.11",
+                "/usr/bin/python3.10",
+                shutil.which("python3"),
+                sys.executable if not getattr(sys, "frozen", False) else None,
+            ]
         seen = set()
         for path in candidates:
             resolved = cls._resolve_binary(path)
             if resolved and resolved not in seen:
                 seen.add(resolved)
                 ver = cls.get_interpreter_version(resolved)
-                found.append((path if os.path.isfile(os.path.expanduser(path or "")) else resolved, ver))
+                found.append((resolved, ver))
         return found
 
 
@@ -297,14 +390,21 @@ class PythonLinter:
         exe = shutil.which("pylint")
         if exe:
             return exe
-        candidates = [
-            os.path.expanduser("~/.local/bin/pylint"),
-            os.path.join(os.path.dirname(InterpreterManager.get_active_interpreter()), "pylint"),
-            "/usr/local/bin/pylint",
-            "/usr/bin/pylint",
-        ]
+        if sys.platform == "win32":
+            interp_dir = os.path.dirname(InterpreterManager.get_active_interpreter())
+            candidates = [
+                os.path.join(interp_dir, "Scripts", "pylint.exe"),
+                os.path.join(interp_dir, "pylint.exe"),
+            ]
+        else:
+            candidates = [
+                os.path.expanduser("~/.local/bin/pylint"),
+                os.path.join(os.path.dirname(InterpreterManager.get_active_interpreter()), "pylint"),
+                "/usr/local/bin/pylint",
+                "/usr/bin/pylint",
+            ]
         for c in candidates:
-            if os.path.isfile(c) and os.access(c, os.X_OK):
+            if os.path.isfile(c) and (sys.platform == "win32" or os.access(c, os.X_OK)):
                 return c
         return None
 
@@ -396,7 +496,7 @@ class PythonLinter:
         pylint_bin = cls._find_pylint_executable() or "pylint"
         cmd = [
             pylint_bin,
-            "--rcfile=/dev/null",
+            f"--rcfile={os.devnull}",
             "--output-format=json",
             "--reports=n",
             "--score=n",
@@ -515,15 +615,20 @@ class PythonRunner:
             rc = -1
 
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=work_dir,
-                    bufsize=0,
-                    start_new_session=True
-                )
+                popen_kwargs = {
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "cwd": work_dir,
+                    "bufsize": 0,
+                }
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = (
+                        subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                    )
+                else:
+                    popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen(cmd, **popen_kwargs)
                 with self._lock:
                     self.process = proc
 
@@ -599,6 +704,22 @@ class PythonRunner:
             return
 
         def _kill_tree(p):
+            if sys.platform == "win32":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                        capture_output=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        timeout=5,
+                        check=False,
+                    )
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                return
+
             self_pgid = os.getpgid(0)
             try:
                 pgid = os.getpgid(p.pid)

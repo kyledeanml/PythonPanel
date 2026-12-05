@@ -1,278 +1,218 @@
 #!/usr/bin/env python3
 """
-PythonPanel - Project File Structure Tree & Sidebar
+PythonPanel - Project File Structure Tree & Sidebar (Windows 11 / PySide6)
 Provides hierarchical directory browsing, folder expand/collapse, file activation,
-context actions (New File, New Folder, Rename, Delete, Reveal in File Manager),
-and toggleable sidebar state for traditional IDE workflow.
+context actions (New File, New Folder, Rename, Delete, Reveal in File Explorer),
+and toggleable sidebar state.
 """
 
 import os
 import shutil
 import subprocess
 import sys
-from typing import Callable, List, Optional, Set
+from typing import Callable, Optional, Set
 
-sys.dont_write_bytecode = True
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
-import gi
-gi.require_version('Gtk', '3.0')
-gi.require_version('Gdk', '3.0')
-gi.require_version('Pango', '1.0')
-from gi.repository import Gtk, Gdk, Pango, GLib, GObject, Gio
+from ui_icons import make_icon
 
 
-# Standard directories and file patterns ignored by default in IDE trees
+class _ElidedTitleLabel(QLabel):
+    """Single-line label that elides with an ellipsis instead of chopping characters."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full_text = text
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def setText(self, text: str):
+        self._full_text = text or ""
+        self.update()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        elided = self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, max(0, rect.width())
+        )
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
+
 IGNORED_DIRS = {
-    '.git',
-    '__pycache__',
-    '.pytest_cache',
-    '.mypy_cache',
-    '.venv',
-    'venv',
-    'env',
-    '.env',
-    '.tox',
-    '.idea',
-    '.vscode',
-    'node_modules',
-    '.eggs',
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".venv",
+    "venv",
+    "env",
+    ".env",
+    ".tox",
+    ".idea",
+    ".vscode",
+    "node_modules",
+    ".eggs",
 }
 
-IGNORED_EXTENSIONS = ('.pyc', '.pyo', '.swp', '.swo', '~')
+IGNORED_EXTENSIONS = (".pyc", ".pyo", ".swp", ".swo", "~")
 
 
-class ProjectSidebar(Gtk.Box):
-    """
-    Project File Structure sidebar panel for PythonPanel.
-    Displays an interactive directory tree with expand/collapse, file opening,
-    refresh, and right-click management tools.
-    """
+class ProjectSidebar(QWidget):
+    """Project File Structure sidebar panel for PythonPanel."""
 
-    __gsignals__ = {
-        'file-activated': (GObject.SignalFlags.RUN_FIRST, None, (str,)),
-        'file-renamed': (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
-        'file-deleted': (GObject.SignalFlags.RUN_FIRST, None, (str,)),
-        'project-changed': (GObject.SignalFlags.RUN_FIRST, None, (str,)),
-        'close-requested': (GObject.SignalFlags.RUN_FIRST, None, ()),
-    }
+    file_activated = Signal(str)
+    file_renamed = Signal(str, str)
+    file_deleted = Signal(str)
+    project_changed = Signal(str)
+    close_requested = Signal()
 
-    # Model columns: (icon_name, display_name, full_path, is_dir, is_loaded)
-    COL_ICON = 0
-    COL_NAME = 1
-    COL_PATH = 2
-    COL_IS_DIR = 3
-    COL_LOADED = 4
+    ROLE_PATH = Qt.ItemDataRole.UserRole
+    ROLE_IS_DIR = Qt.ItemDataRole.UserRole + 1
+    ROLE_LOADED = Qt.ItemDataRole.UserRole + 2
 
-    def __init__(self, project_root: Optional[str] = None):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.set_name("project-sidebar")
-        Gtk.StyleContext.add_class(self.get_style_context(), "sidebar-box")
-
+    def __init__(self, project_root: Optional[str] = None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ProjectSidebar")
         self.project_root: Optional[str] = None
         self.show_hidden = False
         self.get_active_file_callback: Optional[Callable[[], Optional[str]]] = None
 
-        self._build_header()
-        self._build_tree_area()
+        self._build_ui()
 
         if project_root and os.path.isdir(project_root):
             self.set_project_root(project_root)
         else:
             self._show_empty_state()
 
-    # --------------------------------------------------------------------------
-    # Header UI
-    # --------------------------------------------------------------------------
-    def _build_header(self):
-        self.header_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self.header_bar.set_name("sidebar-header")
-        Gtk.StyleContext.add_class(self.header_bar.get_style_context(), "sidebar-header")
-        self.header_bar.set_margin_start(8)
-        self.header_bar.set_margin_end(6)
-        self.header_bar.set_margin_top(6)
-        self.header_bar.set_margin_bottom(6)
+    def _build_ui(self):
+        self.setMinimumWidth(210)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        # Title: Folder icon + Project folder name (clickable to open folder)
-        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        icon = Gtk.Image.new_from_icon_name("folder-symbolic", Gtk.IconSize.MENU)
-        title_box.pack_start(icon, False, False, 0)
+        # Header (36px height matches the editor QTabBar height seamlessly)
+        self.header_bar = QWidget()
+        self.header_bar.setObjectName("SidebarHeader")
+        self.header_bar.setFixedHeight(36)
+        hb = QHBoxLayout(self.header_bar)
+        hb.setContentsMargins(10, 0, 6, 0)
+        hb.setSpacing(1)
 
-        self.lbl_project = Gtk.Label(label="PROJECT")
-        self.lbl_project.set_xalign(0)
-        self.lbl_project.set_ellipsize(Pango.EllipsizeMode.END)
-        Gtk.StyleContext.add_class(self.lbl_project.get_style_context(), "sidebar-title")
-        title_box.pack_start(self.lbl_project, True, True, 0)
+        self.lbl_project = _ElidedTitleLabel("PROJECT")
+        self.lbl_project.setObjectName("SidebarTitle")
+        self.lbl_project.setToolTip("Click Open Folder to switch project")
+        hb.addWidget(self.lbl_project, 1)
 
-        ev_title = Gtk.EventBox()
-        ev_title.add(title_box)
-        ev_title.connect("button-press-event", lambda w, e: self.on_open_folder_dialog())
-        ev_title.set_tooltip_text("Click to open or switch project folder")
-        self.header_bar.pack_start(ev_title, True, True, 0)
+        def _make_btn(icon_name: str, tip: str, slot):
+            b = QPushButton()
+            b.setObjectName("SidebarIconBtn")
+            b.setIcon(make_icon(icon_name, color="#94a3b8", size=14, active_color="#00f0ff"))
+            b.setIconSize(QSize(13, 13))
+            b.setFixedSize(22, 22)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            hb.addWidget(b)
+            return b
 
-        # Action Button Box (linked)
-        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=1)
+        self.btn_open_folder = _make_btn("folder_open", "Open Project Folder...", self.on_open_folder_dialog)
+        self.btn_new_file = _make_btn("new_file", "New File in Project", lambda: self.on_new_file())
+        self.btn_new_folder = _make_btn("new_folder", "New Folder in Project", lambda: self.on_new_folder())
+        self.btn_refresh = _make_btn("refresh", "Refresh Project Tree", self.refresh)
+        self.btn_collapse = _make_btn("collapse_all", "Collapse All Folders", self.collapse_all)
+        self.btn_close = _make_btn("chevron_left", "Hide Project Sidebar (Ctrl+B or F9)", self.close_requested.emit)
 
-        # 0. Open Project Folder
-        self.btn_open_folder = Gtk.Button.new_from_icon_name("folder-open-symbolic", Gtk.IconSize.MENU)
-        self.btn_open_folder.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_open_folder.set_tooltip_text("Open Project Folder...")
-        self.btn_open_folder.connect("clicked", lambda b: self.on_open_folder_dialog())
-        actions_box.pack_start(self.btn_open_folder, False, False, 0)
+        layout.addWidget(self.header_bar)
 
-        # 1. New File in Project
-        self.btn_new_file = Gtk.Button.new_from_icon_name("document-new-symbolic", Gtk.IconSize.MENU)
-        self.btn_new_file.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_new_file.set_tooltip_text("New File in Project")
-        self.btn_new_file.connect("clicked", lambda b: self.on_new_file())
-        actions_box.pack_start(self.btn_new_file, False, False, 0)
+        # Tree
+        self.tree = QTreeWidget()
+        self.tree.setObjectName("ProjectTree")
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(16)
+        self.tree.setIconSize(QSize(15, 15))
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAnimated(True)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.itemActivated.connect(self._on_item_activated)
+        self.tree.itemClicked.connect(self._on_item_clicked)
+        self.tree.itemExpanded.connect(self._on_item_expanded)
+        self.tree.customContextMenuRequested.connect(self._on_context_menu)
+        layout.addWidget(self.tree, 1)
 
-        # 2. New Folder in Project
-        self.btn_new_folder = Gtk.Button.new_from_icon_name("folder-new-symbolic", Gtk.IconSize.MENU)
-        self.btn_new_folder.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_new_folder.set_tooltip_text("New Folder in Project")
-        self.btn_new_folder.connect("clicked", lambda b: self.on_new_folder())
-        actions_box.pack_start(self.btn_new_folder, False, False, 0)
-
-        # 3. Refresh Tree
-        self.btn_refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
-        self.btn_refresh.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_refresh.set_tooltip_text("Refresh Project Tree")
-        self.btn_refresh.connect("clicked", lambda b: self.refresh())
-        actions_box.pack_start(self.btn_refresh, False, False, 0)
-
-        # 4. Collapse All
-        self.btn_collapse = Gtk.Button.new_from_icon_name("format-indent-less-symbolic", Gtk.IconSize.MENU)
-        self.btn_collapse.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_collapse.set_tooltip_text("Collapse All Folders")
-        self.btn_collapse.connect("clicked", lambda b: self.collapse_all())
-        actions_box.pack_start(self.btn_collapse, False, False, 0)
-
-        # 5. Hide Sidebar
-        self.btn_close = Gtk.Button.new_from_icon_name("pan-start-symbolic", Gtk.IconSize.MENU)
-        self.btn_close.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_close.set_tooltip_text("Hide Project Sidebar (Ctrl+B or F9)")
-        self.btn_close.connect("clicked", lambda b: self.emit("close-requested"))
-        actions_box.pack_start(self.btn_close, False, False, 0)
-
-        self.header_bar.pack_end(actions_box, False, False, 0)
-        self.pack_start(self.header_bar, False, False, 0)
-
-        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        self.pack_start(sep, False, False, 0)
-
-    # --------------------------------------------------------------------------
-    # Tree Area
-    # --------------------------------------------------------------------------
-    def _build_tree_area(self):
-        # Tree View in ScrolledWindow (Directly packed, always rendered & visible)
-        self.scrolled_tree = Gtk.ScrolledWindow()
-        self.scrolled_tree.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-
-        # Store: icon_name, name, full_path, is_dir, is_loaded
-        self.store = Gtk.TreeStore(str, str, str, bool, bool)
-        self.tree_view = Gtk.TreeView(model=self.store)
-        self.tree_view.set_headers_visible(False)
-        self.tree_view.set_enable_search(True)
-        self.tree_view.set_search_column(self.COL_NAME)
-        self.tree_view.set_activate_on_single_click(True)
-
-        col = Gtk.TreeViewColumn("Project Files")
-        col.set_spacing(6)
-
-        # Icon renderer
-        render_pix = Gtk.CellRendererPixbuf()
-        col.pack_start(render_pix, False)
-        col.add_attribute(render_pix, "icon_name", self.COL_ICON)
-
-        # Text renderer
-        render_text = Gtk.CellRendererText()
-        render_text.set_property("ellipsize", Pango.EllipsizeMode.END)
-        col.pack_start(render_text, True)
-        col.add_attribute(render_text, "text", self.COL_NAME)
-
-        self.tree_view.append_column(col)
-
-        self.tree_view.connect("row-activated", self._on_row_activated)
-        self.tree_view.connect("row-expanded", self._on_row_expanded)
-        self.tree_view.connect("row-collapsed", self._on_row_collapsed)
-        self.tree_view.connect("button-press-event", self._on_tree_button_press)
-
-        self.scrolled_tree.add(self.tree_view)
-        self.pack_start(self.scrolled_tree, True, True, 0)
-
-    # --------------------------------------------------------------------------
-    # Project Root Management
-    # --------------------------------------------------------------------------
     def set_project_root(self, root_path: str):
-        """Set the active project root directory and scan its immediate tree."""
         if not root_path or not os.path.isdir(root_path):
             self._show_empty_state()
             return
-
         abs_root = os.path.abspath(root_path)
         self.project_root = abs_root
-
         base_name = os.path.basename(abs_root) or abs_root
-        self.lbl_project.set_text(base_name)
-        self.lbl_project.set_tooltip_text(abs_root)
-
+        self.lbl_project.setText(base_name.upper())
+        self.lbl_project.setToolTip(abs_root)
         self.refresh()
-        self.emit("project-changed", abs_root)
+        self.project_changed.emit(abs_root)
 
     def get_project_root(self) -> Optional[str]:
         return self.project_root
 
     def _show_empty_state(self):
         self.project_root = None
-        self.lbl_project.set_text("NO PROJECT")
-        self.lbl_project.set_tooltip_text("Click to open or choose a project folder")
-        self.store.clear()
-        # Add prominent actionable items directly in the tree so user never sees a blank space
-        self.store.append(None, [
-            "folder-open-symbolic",
-            "Open Project Folder...",
-            "__ACTION_OPEN_FOLDER__",
-            False,
-            True
-        ])
+        self.lbl_project.setText("NO PROJECT")
+        self.lbl_project.setToolTip("Open a project folder")
+        self.tree.clear()
+
+        item_open = QTreeWidgetItem(["Open Project Folder..."])
+        item_open.setData(0, self.ROLE_PATH, "__ACTION_OPEN_FOLDER__")
+        item_open.setData(0, self.ROLE_IS_DIR, False)
+        item_open.setData(0, self.ROLE_LOADED, True)
+        item_open.setIcon(0, make_icon("folder_open", color="#00f0ff", size=15))
+        self.tree.addTopLevelItem(item_open)
+
         if self.get_active_file_callback:
             active_f = self.get_active_file_callback()
             if active_f and os.path.exists(active_f):
                 parent_dir = os.path.dirname(os.path.abspath(active_f))
                 base_p = os.path.basename(parent_dir) or parent_dir
-                self.store.append(None, [
-                    "folder-symbolic",
-                    f"Open Current File Folder ({base_p})",
-                    f"__ACTION_OPEN_PARENT__{parent_dir}",
-                    False,
-                    True
-                ])
+                item_p = QTreeWidgetItem([f"Open Current File Folder ({base_p})"])
+                item_p.setData(0, self.ROLE_PATH, f"__ACTION_OPEN_PARENT__{parent_dir}")
+                item_p.setData(0, self.ROLE_IS_DIR, False)
+                item_p.setData(0, self.ROLE_LOADED, True)
+                item_p.setIcon(0, make_icon("tree_folder", color="#38bdf8", size=15))
+                self.tree.addTopLevelItem(item_p)
 
     def refresh(self):
-        """Rescan project directory while preserving user's expanded folder state."""
         if not self.project_root or not os.path.isdir(self.project_root):
             self._show_empty_state()
             return
-
-        expanded_paths = self._get_expanded_paths()
-        self.store.clear()
-
-        # Populate top level items of project_root
+        expanded = self._get_expanded_paths()
+        self.tree.clear()
         self._populate_directory(None, self.project_root)
-
-        # Restore expanded folders
-        if expanded_paths:
-            self._restore_expanded_paths(expanded_paths)
+        if expanded:
+            self._restore_expanded_paths(expanded)
 
     def collapse_all(self):
-        """Collapse all folders in the project tree."""
-        self.tree_view.collapse_all()
+        self.tree.collapseAll()
 
-    # --------------------------------------------------------------------------
-    # Tree Population & Dynamic Lazy Loading
-    # --------------------------------------------------------------------------
-    def _populate_directory(self, parent_iter: Optional[Gtk.TreeIter], dir_path: str):
-        """Read directory entries, sort folders first, and append to TreeStore."""
+    def _populate_directory(self, parent_item: Optional[QTreeWidgetItem], dir_path: str):
         try:
             entries = list(os.scandir(dir_path))
         except (PermissionError, FileNotFoundError, OSError):
@@ -280,67 +220,75 @@ class ProjectSidebar(Gtk.Box):
 
         dirs = []
         files = []
-
         for e in entries:
             name = e.name
-            if not self.show_hidden and name.startswith('.'):
+            if not self.show_hidden and name.startswith("."):
                 continue
             if not self.show_hidden and name in IGNORED_DIRS:
                 continue
             if not self.show_hidden and any(name.endswith(ext) for ext in IGNORED_EXTENSIONS):
                 continue
-
             try:
                 is_dir = e.is_dir(follow_symlinks=False)
             except OSError:
                 is_dir = False
-
-            if is_dir:
-                dirs.append(e)
-            else:
-                files.append(e)
+            (dirs if is_dir else files).append(e)
 
         dirs.sort(key=lambda x: x.name.lower())
         files.sort(key=lambda x: x.name.lower())
 
-        # Add subdirectories
-        for d in dirs:
-            icon = "folder"
-            child_iter = self.store.append(parent_iter, [
-                icon,
-                d.name,
-                d.path,
-                True,
-                False  # is_loaded
-            ])
-            # Check if directory has sub-entries to display expander arrow
-            if self._dir_has_entries(d.path):
-                self.store.append(child_iter, [
-                    "folder",
-                    "Loading...",
-                    "",
-                    False,
-                    False
-                ])
+        dir_icon = make_icon("tree_folder", color="#38bdf8", size=15)
+        py_icon = make_icon("tree_python", color="#00f0ff", size=15)
+        cfg_icon = make_icon("tree_doc", color="#7dd3fc", size=15)
+        doc_icon = make_icon("tree_doc", color="#94a3b8", size=15)
+        file_icon = make_icon("tree_file", color="#cbd5e1", size=15)
 
-        # Add files
+        def _icon_for_file(fname: str):
+            low = fname.lower()
+            if low.endswith((".py", ".pyw", ".pyi")):
+                return py_icon
+            if low.endswith((".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".spec")):
+                return cfg_icon
+            if low.endswith((".md", ".txt", ".rst", ".sh", ".desktop")):
+                return doc_icon
+            return file_icon
+
+        for d in dirs:
+            node = QTreeWidgetItem([d.name])
+            node.setData(0, self.ROLE_PATH, d.path)
+            node.setData(0, self.ROLE_IS_DIR, True)
+            node.setData(0, self.ROLE_LOADED, False)
+            node.setIcon(0, dir_icon)
+            node.setToolTip(0, d.path)
+            if parent_item is None:
+                self.tree.addTopLevelItem(node)
+            else:
+                parent_item.addChild(node)
+            if self._dir_has_entries(d.path):
+                placeholder = QTreeWidgetItem(["Loading..."])
+                placeholder.setData(0, self.ROLE_PATH, "")
+                placeholder.setData(0, self.ROLE_IS_DIR, False)
+                placeholder.setData(0, self.ROLE_LOADED, False)
+                node.addChild(placeholder)
+
         for f in files:
-            icon = self.get_file_icon(f.name)
-            self.store.append(parent_iter, [
-                icon,
-                f.name,
-                f.path,
-                False,
-                True  # is_loaded
-            ])
+            node = QTreeWidgetItem([f.name])
+            node.setData(0, self.ROLE_PATH, f.path)
+            node.setData(0, self.ROLE_IS_DIR, False)
+            node.setData(0, self.ROLE_LOADED, True)
+            node.setIcon(0, _icon_for_file(f.name))
+            node.setToolTip(0, f.path)
+            if parent_item is None:
+                self.tree.addTopLevelItem(node)
+            else:
+                parent_item.addChild(node)
 
     def _dir_has_entries(self, dir_path: str) -> bool:
-        """Quick check if a directory has visible entries."""
         try:
             with os.scandir(dir_path) as it:
                 for e in it:
                     name = e.name
-                    if not self.show_hidden and name.startswith('.'):
+                    if not self.show_hidden and name.startswith("."):
                         continue
                     if not self.show_hidden and name in IGNORED_DIRS:
                         continue
@@ -351,499 +299,241 @@ class ProjectSidebar(Gtk.Box):
             pass
         return False
 
-    @staticmethod
-    def get_file_icon(filename: str) -> str:
-        """Select appropriate icon based on file extension."""
-        lower = filename.lower()
-        if lower.endswith((".py", ".pyw")):
-            return "text-x-python"
-        elif lower.endswith((".md", ".markdown", ".rst", ".txt")):
-            return "text-x-generic"
-        elif lower.endswith((".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml")):
-            return "text-x-generic"
-        elif lower.endswith((".sh", ".bash", ".zsh")):
-            return "text-x-script"
-        elif lower.endswith((".html", ".htm", ".css", ".js", ".ts")):
-            return "text-html"
-        elif lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico")):
-            return "image-x-generic"
-        elif lower.endswith((".pdf",)):
-            return "document-open-symbolic"
-        return "text-x-generic"
+    def _ensure_dir_loaded(self, item: QTreeWidgetItem):
+        if item.data(0, self.ROLE_IS_DIR) and not item.data(0, self.ROLE_LOADED):
+            dir_path = item.data(0, self.ROLE_PATH)
+            item.takeChildren()
+            if dir_path and os.path.isdir(dir_path):
+                self._populate_directory(item, dir_path)
+            item.setData(0, self.ROLE_LOADED, True)
 
-    # --------------------------------------------------------------------------
-    # Tree Events & Expand / Collapse
-    # --------------------------------------------------------------------------
-    def _on_row_activated(self, tree_view, path, column):
-        """User clicked or pressed Enter on a tree row."""
-        model = self.store
-        tree_iter = model.get_iter(path)
-        is_dir = model.get_value(tree_iter, self.COL_IS_DIR)
-        full_path = model.get_value(tree_iter, self.COL_PATH)
+    def _on_item_expanded(self, item: QTreeWidgetItem):
+        self._ensure_dir_loaded(item)
 
+    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int):
+        full_path = item.data(0, self.ROLE_PATH)
         if full_path == "__ACTION_OPEN_FOLDER__":
             self.on_open_folder_dialog()
+        elif full_path and str(full_path).startswith("__ACTION_OPEN_PARENT__"):
+            target = str(full_path).replace("__ACTION_OPEN_PARENT__", "", 1)
+            if os.path.isdir(target):
+                self.set_project_root(target)
+
+    def _on_item_activated(self, item: QTreeWidgetItem, _col: int):
+        full_path = item.data(0, self.ROLE_PATH)
+        is_dir = item.data(0, self.ROLE_IS_DIR)
+        if not full_path or str(full_path).startswith("__ACTION_"):
             return
-        if full_path and str(full_path).startswith("__ACTION_OPEN_PARENT__"):
-            parent_target = str(full_path).replace("__ACTION_OPEN_PARENT__", "")
-            if os.path.isdir(parent_target):
-                self.set_project_root(parent_target)
-            return
-
         if is_dir:
-            if tree_view.row_expanded(path):
-                tree_view.collapse_row(path)
-            else:
-                tree_view.expand_row(path, False)
-        else:
-            if full_path and os.path.isfile(full_path):
-                self.emit("file-activated", full_path)
+            item.setExpanded(not item.isExpanded())
+        elif os.path.isfile(full_path):
+            self.file_activated.emit(full_path)
 
-    def _ensure_dir_loaded(self, tree_iter: Gtk.TreeIter, dir_path: str):
-        """Ensure a directory node's contents are populated."""
-        if not self.store.get_value(tree_iter, self.COL_LOADED):
-            while self.store.iter_has_child(tree_iter):
-                dummy = self.store.iter_children(tree_iter)
-                self.store.remove(dummy)
-            self._populate_directory(tree_iter, dir_path)
-            self.store.set_value(tree_iter, self.COL_LOADED, True)
-            self.store.set_value(tree_iter, self.COL_ICON, "folder-open")
-
-    def _on_row_expanded(self, tree_view, tree_iter, path):
-        """Lazy load directory contents when node is expanded."""
-        is_dir = self.store.get_value(tree_iter, self.COL_IS_DIR)
-        dir_path = self.store.get_value(tree_iter, self.COL_PATH)
-        if is_dir and dir_path:
-            self._ensure_dir_loaded(tree_iter, dir_path)
-
-    def _on_row_collapsed(self, tree_view, tree_iter, path):
-        """Change icon back to standard folder when collapsed."""
-        model = self.store
-        is_dir = model.get_value(tree_iter, self.COL_IS_DIR)
-        if is_dir:
-            model.set_value(tree_iter, self.COL_ICON, "folder")
-
-    # --------------------------------------------------------------------------
-    # State Preservation (Expanded Folders & File Highlight)
-    # --------------------------------------------------------------------------
     def _get_expanded_paths(self) -> Set[str]:
-        expanded = set()
+        expanded: Set[str] = set()
 
-        def _check_node(model, path, tree_iter):
-            if self.tree_view.row_expanded(path):
-                full_path = model.get_value(tree_iter, self.COL_PATH)
-                if full_path:
-                    expanded.add(full_path)
+        def _walk(item: QTreeWidgetItem):
+            if item.isExpanded():
+                p = item.data(0, self.ROLE_PATH)
+                if p:
+                    expanded.add(p)
+                for i in range(item.childCount()):
+                    _walk(item.child(i))
 
-        self.store.foreach(_check_node)
+        for i in range(self.tree.topLevelItemCount()):
+            _walk(self.tree.topLevelItem(i))
         return expanded
 
-    def _restore_expanded_paths(self, expanded_paths: Set[str]):
-        def _expand_matching(model, path, tree_iter):
-            full_path = model.get_value(tree_iter, self.COL_PATH)
-            if full_path in expanded_paths:
-                self._ensure_dir_loaded(tree_iter, full_path)
-                self.tree_view.expand_row(path, False)
+    def _restore_expanded_paths(self, expanded: Set[str]):
+        def _walk(item: QTreeWidgetItem):
+            p = item.data(0, self.ROLE_PATH)
+            if p in expanded:
+                self._ensure_dir_loaded(item)
+                item.setExpanded(True)
+                for i in range(item.childCount()):
+                    _walk(item.child(i))
 
-        self.store.foreach(_expand_matching)
+        for i in range(self.tree.topLevelItemCount()):
+            _walk(self.tree.topLevelItem(i))
 
     def highlight_file(self, file_path: str):
-        """Expand parent directories and select the active file in the tree."""
         if not self.project_root or not file_path:
             return
-        abs_root = os.path.abspath(self.project_root)
         abs_target = os.path.abspath(file_path)
         try:
-            if os.path.commonpath([abs_root, abs_target]) != abs_root or abs_target == abs_root:
-                return
+            rel = os.path.relpath(abs_target, self.project_root)
         except ValueError:
             return
+        if rel.startswith("..") or os.path.isabs(rel):
+            return
 
-        # Ensure parent directories up to root are loaded and expanded
-        rel_path = os.path.relpath(abs_target, self.project_root)
-        parts = rel_path.split(os.sep)
+        parts = [p for p in rel.split(os.sep) if p and p != "."]
+        if not parts:
+            return
 
-        cur_dir = self.project_root
-        parent_iter = None
-        for p in parts[:-1]:
-            cur_dir = os.path.join(cur_dir, p)
-            found = False
-            child = self.store.iter_children(parent_iter)
-            while child:
-                if self.store.get_value(child, self.COL_PATH) == cur_dir:
-                    self._ensure_dir_loaded(child, cur_dir)
-                    tpath = self.store.get_path(child)
-                    self.tree_view.expand_row(tpath, False)
-                    parent_iter = child
-                    found = True
+        parent_item: Optional[QTreeWidgetItem] = None
+        for idx, part in enumerate(parts):
+            found = None
+            count = parent_item.childCount() if parent_item else self.tree.topLevelItemCount()
+            for i in range(count):
+                cand = parent_item.child(i) if parent_item else self.tree.topLevelItem(i)
+                if cand.text(0) == part:
+                    found = cand
                     break
-                child = self.store.iter_next(child)
             if not found:
-                break
-
-        # Select target file
-        child = self.store.iter_children(parent_iter)
-        while child:
-            if self.store.get_value(child, self.COL_PATH) == abs_target:
-                tpath = self.store.get_path(child)
-                self.tree_view.get_selection().select_path(tpath)
-                self.tree_view.set_cursor(tpath, None, False)
-                self.tree_view.scroll_to_cell(tpath, None, True, 0.5, 0.0)
-                break
-            child = self.store.iter_next(child)
-
-    # --------------------------------------------------------------------------
-    # Context Menu & Actions
-    # --------------------------------------------------------------------------
-    def _on_tree_button_press(self, tree_view, event):
-        """Right click context menu for files and folders."""
-        if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 3:
-            pos_info = tree_view.get_path_at_pos(int(event.x), int(event.y))
-            if pos_info is not None:
-                path, col, cell_x, cell_y = pos_info
-                tree_view.set_cursor(path, col, False)
-                tree_iter = self.store.get_iter(path)
-                item_path = self.store.get_value(tree_iter, self.COL_PATH)
-                is_dir = self.store.get_value(tree_iter, self.COL_IS_DIR)
+                return
+            if idx < len(parts) - 1:
+                self._ensure_dir_loaded(found)
+                found.setExpanded(True)
+                parent_item = found
             else:
-                item_path = self.project_root
-                is_dir = True
-
-            self._show_context_menu(event, item_path, is_dir)
-            return True
-        return False
-
-    def _show_context_menu(self, event, target_path: Optional[str], is_dir: bool):
-        menu = Gtk.Menu()
-        base_dir = target_path if is_dir else os.path.dirname(target_path) if target_path else self.project_root
-
-        # New File
-        it_new_f = Gtk.MenuItem(label="New File...")
-        it_new_f.connect("activate", lambda w: self.on_new_file(base_dir))
-        menu.append(it_new_f)
-
-        # New Folder
-        it_new_d = Gtk.MenuItem(label="New Folder...")
-        it_new_d.connect("activate", lambda w: self.on_new_folder(base_dir))
-        menu.append(it_new_d)
-
-        menu.append(Gtk.SeparatorMenuItem())
-
-        if target_path and target_path != self.project_root:
-            # Rename
-            it_ren = Gtk.MenuItem(label="Rename...")
-            it_ren.connect("activate", lambda w: self.on_rename(target_path))
-            menu.append(it_ren)
-
-            # Delete
-            it_del = Gtk.MenuItem(label="Delete")
-            it_del.connect("activate", lambda w: self.on_delete(target_path, is_dir))
-            menu.append(it_del)
-
-            menu.append(Gtk.SeparatorMenuItem())
-
-        # Copy Path
-        if target_path:
-            it_copy = Gtk.MenuItem(label="Copy Path")
-            it_copy.connect("activate", lambda w: self._copy_to_clipboard(target_path))
-            menu.append(it_copy)
-
-            # Reveal in File Manager
-            it_reveal = Gtk.MenuItem(label="Reveal in File Manager")
-            it_reveal.connect("activate", lambda w: self._reveal_in_file_manager(target_path))
-            menu.append(it_reveal)
-
-            menu.append(Gtk.SeparatorMenuItem())
-
-        # Show / Hide Hidden Files
-        it_hidden = Gtk.CheckMenuItem(label="Show Hidden Files")
-        it_hidden.set_active(self.show_hidden)
-        it_hidden.connect("toggled", lambda w: self._on_toggle_hidden(w.get_active()))
-        menu.append(it_hidden)
-
-        menu.show_all()
-        menu.popup_at_pointer(event)
-
-    def _on_toggle_hidden(self, active: bool):
-        self.show_hidden = active
-        self.refresh()
-
-    def _copy_to_clipboard(self, text: str):
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        if clipboard:
-            clipboard.set_text(text, -1)
-
-    def _reveal_in_file_manager(self, target_path: str):
-        if not target_path or "\x00" in str(target_path):
-            return
-        abs_target = os.path.abspath(target_path)
-        folder = abs_target if os.path.isdir(abs_target) else os.path.dirname(abs_target)
-        if not folder or not os.path.isdir(folder):
-            return
-        try:
-            Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(folder, None), None)
-        except Exception:
-            try:
-                subprocess.Popen(["xdg-open", folder])
-            except Exception:
-                pass
-
-    @staticmethod
-    def _validate_child_path(dest_dir: str, child_name: str) -> str:
-        """Validate a single-component filename inside dest_dir, blocking path traversal."""
-        if not dest_dir or not isinstance(dest_dir, str) or "\x00" in dest_dir:
-            raise ValueError("Invalid destination directory.")
-        if not child_name or not isinstance(child_name, str) or "\x00" in child_name:
-            raise ValueError("File or folder name cannot be empty.")
-        clean_name = child_name.strip()
-        if not clean_name or clean_name in (".", ".."):
-            raise ValueError(f"Invalid name: '{child_name}'")
-        if "/" in clean_name or "\\" in clean_name or os.sep in clean_name:
-            raise ValueError("Name cannot contain path separators ('/' or '\\').")
-
-        abs_dest = os.path.abspath(dest_dir)
-        candidate = os.path.abspath(os.path.join(abs_dest, clean_name))
-        if os.path.dirname(candidate) != abs_dest or candidate == abs_dest:
-            raise ValueError("Path traversal outside target directory is not permitted.")
-        return candidate
-
-    def create_file_in_dir(self, dest_dir: str, fname: str) -> str:
-        new_path = self._validate_child_path(dest_dir, fname)
-        if not os.path.lexists(new_path):
-            with open(new_path, "w", encoding="utf-8") as f:
-                if new_path.endswith(".py"):
-                    f.write("#!/usr/bin/env python3\n\"\"\"Module description.\"\"\"\n\n")
-                else:
-                    f.write("")
-        self.refresh()
-        self.highlight_file(new_path)
-        self.emit("file-activated", new_path)
-        return new_path
-
-    def create_folder_in_dir(self, dest_dir: str, dname: str) -> str:
-        new_dir = self._validate_child_path(dest_dir, dname)
-        os.makedirs(new_dir, exist_ok=True)
-        self.refresh()
-        self.highlight_file(new_dir)
-        return new_dir
-
-    def rename_item(self, target_path: str, new_name: str) -> str:
-        if not target_path or "\x00" in str(target_path):
-            raise ValueError("Invalid target path.")
-        abs_old = os.path.abspath(target_path)
-        parent_dir = os.path.dirname(abs_old)
-        new_path = self._validate_child_path(parent_dir, new_name)
-        if os.path.lexists(new_path):
-            raise FileExistsError(f"Destination already exists: {os.path.basename(new_path)}")
-        os.rename(abs_old, new_path)
-        self.refresh()
-        self.highlight_file(new_path)
-        self.emit("file-renamed", abs_old, new_path)
-        return new_path
-
-    def delete_item(self, target_path: str, is_dir: bool = False):
-        if not target_path or "\x00" in str(target_path):
-            raise ValueError("Invalid target path.")
-        abs_target = os.path.abspath(target_path)
-        protected = {"/", os.path.abspath(os.path.expanduser("~"))}
-        if self.project_root:
-            abs_root = os.path.abspath(self.project_root)
-            protected.add(abs_root)
-            if os.path.commonpath([abs_root, abs_target]) != abs_root:
-                raise PermissionError("Refusing to delete path outside project root.")
-        if abs_target in protected:
-            raise PermissionError(f"Refusing to delete protected root directory: {abs_target}")
-
-        if os.path.islink(abs_target) or not is_dir:
-            os.unlink(abs_target)
-        else:
-            shutil.rmtree(abs_target)
-        self.refresh()
-        self.emit("file-deleted", abs_target)
+                self.tree.setCurrentItem(found)
+                self.tree.scrollToItem(found)
 
     # --------------------------------------------------------------------------
-    # Interactive Actions: New File / Folder / Rename / Delete
+    # Context Menu & File Actions
     # --------------------------------------------------------------------------
-    def on_new_file(self, target_dir: Optional[str] = None):
-        """Prompt user for new filename, create it, refresh tree, and open tab."""
-        dest_dir = target_dir or self.project_root
-        if not dest_dir or not os.path.isdir(dest_dir):
-            return
+    def _selected_target_dir(self) -> Optional[str]:
+        item = self.tree.currentItem()
+        if item:
+            p = item.data(0, self.ROLE_PATH)
+            is_dir = item.data(0, self.ROLE_IS_DIR)
+            if p and not str(p).startswith("__ACTION_"):
+                return p if is_dir else os.path.dirname(p)
+        return self.project_root
 
-        dialog = Gtk.Dialog(
-            title="New File",
-            parent=self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None,
-            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
-            buttons=("Cancel", Gtk.ResponseType.CANCEL, "Create", Gtk.ResponseType.OK)
-        )
-        dialog.set_default_response(Gtk.ResponseType.OK)
-        content = dialog.get_content_area()
-        content.set_spacing(8)
-        content.set_margin_start(16)
-        content.set_margin_end(16)
-        content.set_margin_top(12)
-        content.set_margin_bottom(12)
+    def _on_context_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        menu = QMenu(self)
 
-        lbl = Gtk.Label(label=f"Enter new file name in:\n{os.path.basename(dest_dir) or dest_dir}")
-        lbl.set_xalign(0)
-        content.pack_start(lbl, False, False, 0)
+        target_path = item.data(0, self.ROLE_PATH) if item else self.project_root
+        is_dir = item.data(0, self.ROLE_IS_DIR) if item else True
+        if target_path and str(target_path).startswith("__ACTION_"):
+            target_path = self.project_root
+            is_dir = True
 
-        entry = Gtk.Entry()
-        entry.set_text("script.py")
-        entry.set_activates_default(True)
-        content.pack_start(entry, False, False, 0)
+        target_dir = target_path if is_dir else (os.path.dirname(target_path) if target_path else self.project_root)
 
-        dialog.show_all()
-        resp = dialog.run()
-        fname = entry.get_text().strip()
-        dialog.destroy()
+        act_new_file = menu.addAction("New File...")
+        act_new_file.triggered.connect(lambda: self.on_new_file(target_dir))
 
-        if resp == Gtk.ResponseType.OK and fname:
-            try:
-                self.create_file_in_dir(dest_dir, fname)
-            except Exception as e:
-                self._show_error_dialog(f"Could not create file:\n{e}")
+        act_new_folder = menu.addAction("New Folder...")
+        act_new_folder.triggered.connect(lambda: self.on_new_folder(target_dir))
 
-    def on_new_folder(self, target_dir: Optional[str] = None):
-        """Prompt user for new folder name and create directory."""
-        dest_dir = target_dir or self.project_root
-        if not dest_dir or not os.path.isdir(dest_dir):
-            return
+        if item and target_path and not str(target_path).startswith("__ACTION_"):
+            menu.addSeparator()
+            if not is_dir:
+                act_open = menu.addAction("Open File")
+                act_open.triggered.connect(lambda: self.file_activated.emit(target_path))
 
-        dialog = Gtk.Dialog(
-            title="New Folder",
-            parent=self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None,
-            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
-            buttons=("Cancel", Gtk.ResponseType.CANCEL, "Create", Gtk.ResponseType.OK)
-        )
-        dialog.set_default_response(Gtk.ResponseType.OK)
-        content = dialog.get_content_area()
-        content.set_spacing(8)
-        content.set_margin_start(16)
-        content.set_margin_end(16)
-        content.set_margin_top(12)
-        content.set_margin_bottom(12)
+            act_rename = menu.addAction("Rename...")
+            act_rename.triggered.connect(lambda: self._rename_item(target_path))
 
-        lbl = Gtk.Label(label=f"Enter folder name in:\n{os.path.basename(dest_dir) or dest_dir}")
-        lbl.set_xalign(0)
-        content.pack_start(lbl, False, False, 0)
+            act_delete = menu.addAction("Delete...")
+            act_delete.triggered.connect(lambda: self._delete_item(target_path))
 
-        entry = Gtk.Entry()
-        entry.set_activates_default(True)
-        content.pack_start(entry, False, False, 0)
+            menu.addSeparator()
+            act_copy = menu.addAction("Copy Full Path")
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(target_path))
 
-        dialog.show_all()
-        resp = dialog.run()
-        dname = entry.get_text().strip()
-        dialog.destroy()
+            act_reveal = menu.addAction("Reveal in File Explorer")
+            act_reveal.triggered.connect(lambda: self._reveal_in_explorer(target_path))
 
-        if resp == Gtk.ResponseType.OK and dname:
-            try:
-                self.create_folder_in_dir(dest_dir, dname)
-            except Exception as e:
-                self._show_error_dialog(f"Could not create folder:\n{e}")
+        menu.addSeparator()
+        act_hidden = menu.addAction("Show Hidden Files")
+        act_hidden.setCheckable(True)
+        act_hidden.setChecked(self.show_hidden)
+        act_hidden.triggered.connect(self._toggle_hidden)
 
-    def on_rename(self, target_path: str):
-        """Prompt user to rename file or directory."""
-        old_name = os.path.basename(target_path)
-        parent_dir = os.path.dirname(target_path)
+        act_refresh = menu.addAction("Refresh")
+        act_refresh.triggered.connect(self.refresh)
 
-        dialog = Gtk.Dialog(
-            title="Rename",
-            parent=self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None,
-            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
-            buttons=("Cancel", Gtk.ResponseType.CANCEL, "Rename", Gtk.ResponseType.OK)
-        )
-        dialog.set_default_response(Gtk.ResponseType.OK)
-        content = dialog.get_content_area()
-        content.set_spacing(8)
-        content.set_margin_start(16)
-        content.set_margin_end(16)
-        content.set_margin_top(12)
-        content.set_margin_bottom(12)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
 
-        lbl = Gtk.Label(label=f"Enter new name for \"{old_name}\":")
-        lbl.set_xalign(0)
-        content.pack_start(lbl, False, False, 0)
-
-        entry = Gtk.Entry()
-        entry.set_text(old_name)
-        entry.set_activates_default(True)
-        content.pack_start(entry, False, False, 0)
-
-        dialog.show_all()
-        resp = dialog.run()
-        new_name = entry.get_text().strip()
-        dialog.destroy()
-
-        if resp == Gtk.ResponseType.OK and new_name and new_name != old_name:
-            try:
-                self.rename_item(target_path, new_name)
-            except Exception as e:
-                self._show_error_dialog(f"Could not rename:\n{e}")
-
-    def on_delete(self, target_path: str, is_dir: bool):
-        """Prompt confirmation and delete file or directory."""
-        name = os.path.basename(target_path)
-        item_kind = "folder and all its contents" if is_dir else "file"
-
-        dialog = Gtk.MessageDialog(
-            transient_for=self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None,
-            flags=Gtk.DialogFlags.MODAL,
-            message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.CANCEL,
-            text=f"Delete {item_kind} \"{name}\"?"
-        )
-        dialog.format_secondary_text("This action cannot be undone.")
-        dialog.add_button("Delete", Gtk.ResponseType.OK)
-
-        resp = dialog.run()
-        dialog.destroy()
-
-        if resp == Gtk.ResponseType.OK:
-            try:
-                self.delete_item(target_path, is_dir=is_dir)
-            except Exception as e:
-                self._show_error_dialog(f"Could not delete:\n{e}")
+    def _toggle_hidden(self, checked: bool):
+        self.show_hidden = checked
+        self.refresh()
 
     def on_open_folder_dialog(self):
-        """Open native folder chooser dialog to select project root."""
-        top = self.get_toplevel()
-        dialog = Gtk.FileChooserNative.new(
-            "Select Project Folder",
-            top if isinstance(top, Gtk.Window) else None,
-            Gtk.FileChooserAction.SELECT_FOLDER,
-            "_Open",
-            "_Cancel"
+        start_dir = self.project_root or os.path.expanduser("~")
+        folder = QFileDialog.getExistingDirectory(self, "Open Project Folder", start_dir)
+        if folder:
+            self.set_project_root(folder)
+
+    def on_new_file(self, target_dir: Optional[str] = None):
+        base_dir = target_dir or self._selected_target_dir()
+        if not base_dir or not os.path.isdir(base_dir):
+            return
+        name, ok = QInputDialog.getText(self, "New File", "File name:", text="untitled.py")
+        if not ok or not name.strip():
+            return
+        new_path = os.path.join(base_dir, name.strip())
+        if os.path.exists(new_path):
+            QMessageBox.warning(self, "Exists", f"'{name.strip()}' already exists.")
+            return
+        try:
+            with open(new_path, "w", encoding="utf-8"):
+                pass
+            self.refresh()
+            self.file_activated.emit(new_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not create file:\n{e}")
+
+    def on_new_folder(self, target_dir: Optional[str] = None):
+        base_dir = target_dir or self._selected_target_dir()
+        if not base_dir or not os.path.isdir(base_dir):
+            return
+        name, ok = QInputDialog.getText(self, "New Folder", "Folder name:")
+        if not ok or not name.strip():
+            return
+        new_path = os.path.join(base_dir, name.strip())
+        try:
+            os.makedirs(new_path, exist_ok=False)
+            self.refresh()
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not create folder:\n{e}")
+
+    def _rename_item(self, old_path: str):
+        old_name = os.path.basename(old_path)
+        new_name, ok = QInputDialog.getText(self, "Rename", "New name:", text=old_name)
+        if not ok or not new_name.strip() or new_name.strip() == old_name:
+            return
+        new_path = os.path.join(os.path.dirname(old_path), new_name.strip())
+        if os.path.exists(new_path):
+            QMessageBox.warning(self, "Exists", f"'{new_name.strip()}' already exists.")
+            return
+        try:
+            os.rename(old_path, new_path)
+            self.refresh()
+            self.file_renamed.emit(old_path, new_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not rename:\n{e}")
+
+    def _delete_item(self, target_path: str):
+        name = os.path.basename(target_path)
+        reply = QMessageBox.question(
+            self,
+            "Delete",
+            f"Permanently delete '{name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
-        if self.project_root:
-            dialog.set_current_folder(self.project_root)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            if os.path.isdir(target_path):
+                shutil.rmtree(target_path)
+            elif os.path.exists(target_path):
+                os.remove(target_path)
+            self.refresh()
+            self.file_deleted.emit(target_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not delete:\n{e}")
 
-        if dialog.run() == Gtk.ResponseType.ACCEPT:
-            folder = dialog.get_filename()
-            if folder and os.path.isdir(folder):
-                self.set_project_root(folder)
-        dialog.destroy()
-
-    def _on_open_active_file_folder(self):
-        """Open the directory containing the currently active file in PythonPanel."""
-        if self.get_active_file_callback:
-            active_file = self.get_active_file_callback()
-            if active_file and os.path.exists(active_file):
-                d = os.path.dirname(os.path.abspath(active_file))
-                self.set_project_root(d)
-                self.highlight_file(active_file)
-                return
-        self.on_open_folder_dialog()
-
-    def _show_error_dialog(self, message: str):
-        top = self.get_toplevel()
-        dialog = Gtk.MessageDialog(
-            transient_for=top if isinstance(top, Gtk.Window) else None,
-            flags=Gtk.DialogFlags.MODAL,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.CLOSE,
-            text=message
-        )
-        dialog.run()
-        dialog.destroy()
+    @staticmethod
+    def _reveal_in_explorer(target_path: str):
+        norm = os.path.normpath(target_path)
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", norm])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(norm)])
