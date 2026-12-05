@@ -241,6 +241,77 @@ class TestEditorLogicAndGUI(unittest.TestCase):
             if os.path.exists(sample_path):
                 os.unlink(sample_path)
 
+    def test_win32_snap_styles_hittest_and_compact_toolbar(self):
+        if sys.platform != "win32":
+            self.skipTest("Win32 snapping test only runs on Windows")
+        import ctypes
+        from ctypes import wintypes
+
+        prev_cfg = os.environ.get("PYTHONPANEL_CONFIG_DIR")
+        iso_cfg = tempfile.mkdtemp(prefix="pythonpanel_snap_cfg_")
+        os.environ["PYTHONPANEL_CONFIG_DIR"] = iso_cfg
+        try:
+            win = PythonPanelWindow()
+            win.resize(1240, 800)
+            win.show()
+            self.app.processEvents()
+            try:
+                hwnd = int(win.winId())
+                user32 = ctypes.windll.user32
+                get_long = user32.GetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user32.GetWindowLongW
+                get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+                get_long.restype = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+
+                style = get_long(hwnd, -16)
+                # Must expose WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU for Aero Snap
+                required_style = 0x00040000 | 0x00C00000 | 0x00010000 | 0x00020000 | 0x00080000
+                self.assertEqual(style & required_style, required_style)
+
+                # Verify WM_NCHITTEST returns HTCAPTION (2) on draggable title bar stretch
+                win_rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(win_rect))
+                dpr = win.devicePixelRatioF() or 1.0
+                # Center-left drag zone inside title_bar (between Save button and Zoom control)
+                drag_x = win_rect.left + int(round((win.btn_save.geometry().right() + 40) * dpr))
+                drag_y = win_rect.top + int(round(24 * dpr))
+                lparam_drag = ((drag_y & 0xFFFF) << 16) | (drag_x & 0xFFFF)
+                ht_drag = user32.SendMessageW(hwnd, 0x0084, 0, lparam_drag)
+                self.assertEqual(ht_drag, 2, f"Expected HTCAPTION (2) on title bar drag zone, got {ht_drag}")
+
+                # Verify WM_NCHITTEST returns HTMAXBUTTON (9) on Maximize button for Win11 Snap Layouts
+                max_center = win.btn_max.mapTo(win, win.btn_max.rect().center())
+                max_x = win_rect.left + int(round(max_center.x() * dpr))
+                max_y = win_rect.top + int(round(max_center.y() * dpr))
+                lparam_max = ((max_y & 0xFFFF) << 16) | (max_x & 0xFFFF)
+                ht_max = user32.SendMessageW(hwnd, 0x0084, 0, lparam_max)
+                self.assertEqual(ht_max, 9, f"Expected HTMAXBUTTON (9) on maximize button, got {ht_max}")
+
+                # Verify WM_NCHITTEST returns HTLEFT (10) on left resize edge
+                edge_x = win_rect.left + 2
+                edge_y = win_rect.top + int(round(200 * dpr))
+                lparam_edge = ((edge_y & 0xFFFF) << 16) | (edge_x & 0xFFFF)
+                ht_edge = user32.SendMessageW(hwnd, 0x0084, 0, lparam_edge)
+                self.assertEqual(ht_edge, 10, f"Expected HTLEFT (10) on left edge, got {ht_edge}")
+
+                # Verify half-screen snap width (768px) activates compact icon toolbar cleanly
+                self.assertFalse(win._compact_toolbar)
+                win.resize(768, 720)
+                self.app.processEvents()
+                self.assertTrue(win._compact_toolbar)
+                self.assertEqual(win.btn_save.text(), "")
+                self.assertGreater(win.btn_zoom_out.parentWidget().geometry().left(), win.btn_save.geometry().right() + 20)
+            finally:
+                win.panel.runner.stop()
+                for i in range(win.tabs.count()):
+                    tab_ed = win.tabs.widget(i)
+                    if hasattr(tab_ed, "set_modified"):
+                        tab_ed.set_modified(False)
+                win.close()
+        finally:
+            if prev_cfg is not None:
+                os.environ["PYTHONPANEL_CONFIG_DIR"] = prev_cfg
+            shutil.rmtree(iso_cfg, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

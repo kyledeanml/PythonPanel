@@ -18,7 +18,7 @@ from typing import List, Optional
 
 sys.dont_write_bytecode = True
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -58,6 +58,73 @@ if HAS_QSVG:
     from PySide6.QtSvg import QSvgRenderer
 
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _GWL_STYLE = -16
+    _WS_CAPTION = 0x00C00000
+    _WS_THICKFRAME = 0x00040000
+    _WS_MINIMIZEBOX = 0x00020000
+    _WS_MAXIMIZEBOX = 0x00010000
+    _WS_SYSMENU = 0x00080000
+    _SWP_NOSIZE = 0x0001
+    _SWP_NOMOVE = 0x0002
+    _SWP_NOZORDER = 0x0004
+    _SWP_NOACTIVATE = 0x0010
+    _SWP_FRAMECHANGED = 0x0020
+
+    _WM_NCCALCSIZE = 0x0083
+    _WM_NCHITTEST = 0x0084
+    _WM_NCMOUSEMOVE = 0x00A0
+    _WM_NCLBUTTONDOWN = 0x00A1
+    _WM_NCLBUTTONUP = 0x00A2
+    _WM_NCMOUSELEAVE = 0x02A2
+
+    _HTCAPTION = 2
+    _HTMAXBUTTON = 9
+    _HTLEFT = 10
+    _HTRIGHT = 11
+    _HTTOP = 12
+    _HTTOPLEFT = 13
+    _HTTOPRIGHT = 14
+    _HTBOTTOM = 15
+    _HTBOTTOMLEFT = 16
+    _HTBOTTOMRIGHT = 17
+
+    _SM_CXSIZEFRAME = 32
+    _SM_CYSIZEFRAME = 33
+    _SM_CXPADDEDBORDER = 92
+
+    _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+    _DWMWA_WINDOW_CORNER_PREFERENCE = 33
+    _DWMWA_BORDER_COLOR = 34
+    _DWMWCP_ROUND = 2
+    _TME_LEAVE = 0x00000002
+    _TME_NONCLIENT = 0x00000010
+
+    class _MARGINS(ctypes.Structure):
+        _fields_ = [
+            ("cxLeftWidth", ctypes.c_int),
+            ("cxRightWidth", ctypes.c_int),
+            ("cyTopHeight", ctypes.c_int),
+            ("cyBottomHeight", ctypes.c_int),
+        ]
+
+    class _NCCALCSIZE_PARAMS(ctypes.Structure):
+        _fields_ = [
+            ("rgrc", wintypes.RECT * 3),
+            ("lppos", ctypes.c_void_p),
+        ]
+
+    class _TRACKMOUSEEVENT(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("hwndTrack", wintypes.HWND),
+            ("dwHoverTime", wintypes.DWORD),
+        ]
+
+
 DARK_NEON_QSS = """
 * {
     font-family: "Segoe UI", "Inter", sans-serif;
@@ -79,6 +146,14 @@ QToolTip {
     background-color: #0a0e1a;
     border: 1px solid rgba(56, 189, 248, 0.24);
     border-radius: 12px;
+}
+#RootFrame[winNative="true"] {
+    border-radius: 0px;
+    border: none;
+}
+#RootFrame[winNative="true"] #TitleHeaderBar,
+#RootFrame[winNative="true"] #FloatingStatusBar {
+    border-radius: 0px;
 }
 #RootFrame[maximized="true"] {
     border-radius: 0px;
@@ -217,7 +292,7 @@ QPushButton:disabled, QToolButton:disabled {
     border-radius: 6px;
     padding: 0px;
 }
-#WinCtrlBtn:hover {
+#WinCtrlBtn:hover, #WinCtrlBtn[ncHovered="true"] {
     background: rgba(255, 255, 255, 0.09);
 }
 #WinCloseBtn:hover {
@@ -585,16 +660,23 @@ class PythonPanelWindow(QMainWindow):
 
     def __init__(self, initial_files: Optional[List[str]] = None):
         super().__init__()
+        self._win_native_snap = sys.platform == "win32"
+        self._win_frame_hwnd: Optional[int] = None
+        self._nc_max_hovered = False
+        self._compact_toolbar = False
+        self._compact_tb_buttons = []
+
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if not self._win_native_snap:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle(self.APP_NAME)
-        self.setMinimumSize(980, 560)
+        self.setMinimumSize(640, 480)
         self.resize(1240, 800)
         self._initializing = True
         self._restoring_tabs = False
         self._has_explicit_project = False
         self._drag_pos: Optional[QPoint] = None
-        self._resize_margin = 8
+        self._resize_margin = 6
 
         self._apply_app_icon()
         self._load_session_state()
@@ -605,20 +687,25 @@ class PythonPanelWindow(QMainWindow):
         self._stats_timer.setInterval(180)
         self._stats_timer.timeout.connect(self._update_stats_now)
 
-        # Outer transparent wrapper with drop shadow for floating borderless look
+        # On Windows 11, let DWM provide native shadow, rounded corners, and Aero Snap
         self._outer_widget = QWidget()
         self._outer_layout = QVBoxLayout(self._outer_widget)
-        self._outer_layout.setContentsMargins(12, 12, 12, 12)
+        if self._win_native_snap:
+            self._outer_layout.setContentsMargins(0, 0, 0, 0)
+        else:
+            self._outer_layout.setContentsMargins(12, 12, 12, 12)
         self._outer_layout.setSpacing(0)
 
         self._root_frame = QFrame()
         self._root_frame.setObjectName("RootFrame")
+        self._root_frame.setProperty("winNative", self._win_native_snap)
         self._root_frame.setProperty("maximized", False)
-        shadow = QGraphicsDropShadowEffect(self._root_frame)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 190))
-        self._root_frame.setGraphicsEffect(shadow)
+        if not self._win_native_snap:
+            shadow = QGraphicsDropShadowEffect(self._root_frame)
+            shadow.setBlurRadius(28)
+            shadow.setOffset(0, 6)
+            shadow.setColor(QColor(0, 0, 0, 190))
+            self._root_frame.setGraphicsEffect(shadow)
 
         self._frame_layout = QVBoxLayout(self._root_frame)
         self._frame_layout.setContentsMargins(0, 0, 0, 0)
@@ -1142,7 +1229,39 @@ class PythonPanelWindow(QMainWindow):
         self.btn_win_close.clicked.connect(self.close)
         tb.addWidget(self.btn_win_close)
 
+        self._compact_tb_buttons = [
+            (self.btn_sidebar, "Sidebar", ""),
+            (self.btn_new, "New", ""),
+            (self.btn_open, "Open", ""),
+            (self.btn_save, "Save", ""),
+            (self.btn_search, "Find", ""),
+            (self.btn_shell, "Shell", ""),
+            (self.btn_lint, "Lint", ""),
+            (self.btn_line_numbers, "# Lines", "#"),
+        ]
+
         self._frame_layout.addWidget(self.title_bar)
+
+    def _update_toolbar_compact_mode(self):
+        w = self.width()
+        compact = w < 1020
+        ultra_compact = w < 720
+        if compact != self._compact_toolbar:
+            self._compact_toolbar = compact
+            for btn, full_txt, compact_txt in self._compact_tb_buttons:
+                btn.setText(compact_txt if compact else full_txt)
+            if compact:
+                self.btn_menu.setText("")
+                self.btn_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+                self.lbl_app_title.setMaximumWidth(120)
+            else:
+                self.btn_menu.setText("Menu")
+                self.btn_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                self.lbl_app_title.setMaximumWidth(160)
+        if hasattr(self, "lbl_app_title"):
+            self.lbl_app_title.setVisible(not ultra_compact)
+        if hasattr(self, "lbl_stats"):
+            self.lbl_stats.setVisible(not ultra_compact)
 
     def _build_main_menu(self) -> QMenu:
         menu = QMenu(self)
@@ -1984,23 +2103,119 @@ class PythonPanelWindow(QMainWindow):
             sc = QShortcut(QKeySequence(seq), self)
             sc.activated.connect(cb)
 
-    def _toggle_maximize(self):
-        if self.isMaximized():
-            self.showNormal()
-            self._outer_layout.setContentsMargins(12, 12, 12, 12)
-            self._root_frame.setProperty("maximized", False)
-            self.btn_max.setIcon(make_icon("win_max", color="#94a3b8", size=14, active_color="#ffffff"))
-        else:
-            self.showMaximized()
-            self._outer_layout.setContentsMargins(0, 0, 0, 0)
-            self._root_frame.setProperty("maximized", True)
-            self.btn_max.setIcon(make_icon("win_restore", color="#94a3b8", size=14, active_color="#ffffff"))
+    def _apply_win32_native_frame(self):
+        """Enable native Windows 11 Aero Snap, Snap Layouts, DWM shadow, and rounded corners."""
+        if not self._win_native_snap:
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd or hwnd == self._win_frame_hwnd:
+                return
+            user32 = ctypes.windll.user32
+            dwmapi = ctypes.windll.dwmapi
+
+            if ctypes.sizeof(ctypes.c_void_p) == 8:
+                get_long = user32.GetWindowLongPtrW
+                set_long = user32.SetWindowLongPtrW
+                long_ptr_t = ctypes.c_longlong
+            else:
+                get_long = user32.GetWindowLongW
+                set_long = user32.SetWindowLongW
+                long_ptr_t = ctypes.c_long
+
+            get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_long.restype = long_ptr_t
+            set_long.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr_t]
+            set_long.restype = long_ptr_t
+
+            style = get_long(hwnd, _GWL_STYLE)
+            desired = _WS_THICKFRAME | _WS_CAPTION | _WS_MAXIMIZEBOX | _WS_MINIMIZEBOX | _WS_SYSMENU
+            if (style & desired) != desired:
+                set_long(hwnd, _GWL_STYLE, style | desired)
+
+            # Extend 1px DWM frame into top edge to keep native Windows 11 drop shadow & snap frame
+            margins = _MARGINS(0, 0, 1, 0)
+            dwmapi.DwmExtendFrameIntoClientArea(wintypes.HWND(hwnd), ctypes.byref(margins))
+
+            dark_val = ctypes.c_int(1)
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                _DWMWA_USE_IMMERSIVE_DARK_MODE,
+                ctypes.byref(dark_val),
+                ctypes.sizeof(dark_val),
+            )
+            corner_pref = ctypes.c_int(_DWMWCP_ROUND)
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                _DWMWA_WINDOW_CORNER_PREFERENCE,
+                ctypes.byref(corner_pref),
+                ctypes.sizeof(corner_pref),
+            )
+            # Subtle dark cyan-slate native DWM border (COLORREF BGR: #14304a -> 0x004a3014)
+            border_color = ctypes.c_uint(0x004A3014)
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                _DWMWA_BORDER_COLOR,
+                ctypes.byref(border_color),
+                ctypes.sizeof(border_color),
+            )
+
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                _SWP_FRAMECHANGED | _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+            )
+            self._win_frame_hwnd = hwnd
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_win32_native_frame()
+        self._update_toolbar_compact_mode()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_toolbar_compact_mode()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_window_state_ui()
+
+    def _sync_window_state_ui(self):
+        maximized = self.isMaximized()
+        if not self._win_native_snap:
+            self._outer_layout.setContentsMargins(0, 0, 0, 0) if maximized else self._outer_layout.setContentsMargins(12, 12, 12, 12)
+        self._root_frame.setProperty("maximized", maximized)
+        self.btn_max.setIcon(
+            make_icon("win_restore" if maximized else "win_max", color="#94a3b8", size=14, active_color="#ffffff")
+        )
         for w in (self._root_frame, self.title_bar, self.status_bar):
             w.style().unpolish(w)
             w.style().polish(w)
 
+    def _set_nc_max_hovered(self, hovered: bool):
+        if self._nc_max_hovered == hovered:
+            return
+        self._nc_max_hovered = hovered
+        self.btn_max.setProperty("ncHovered", hovered)
+        self.btn_max.style().unpolish(self.btn_max)
+        self.btn_max.style().polish(self.btn_max)
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._sync_window_state_ui()
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and hasattr(self, "title_bar"):
+        if not self._win_native_snap and event.button() == Qt.MouseButton.LeftButton and hasattr(self, "title_bar"):
             pos_in_bar = self.title_bar.mapFromGlobal(event.globalPosition().toPoint())
             if self.title_bar.rect().contains(pos_in_bar):
                 child = self.title_bar.childAt(pos_in_bar)
@@ -2011,7 +2226,7 @@ class PythonPanelWindow(QMainWindow):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+        if not self._win_native_snap and self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
             if self.isMaximized():
                 self._toggle_maximize()
             self.move(event.globalPosition().toPoint() - self._drag_pos)
@@ -2024,7 +2239,7 @@ class PythonPanelWindow(QMainWindow):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and hasattr(self, "title_bar"):
+        if not self._win_native_snap and event.button() == Qt.MouseButton.LeftButton and hasattr(self, "title_bar"):
             pos_in_bar = self.title_bar.mapFromGlobal(event.globalPosition().toPoint())
             if self.title_bar.rect().contains(pos_in_bar):
                 child = self.title_bar.childAt(pos_in_bar)
@@ -2034,37 +2249,112 @@ class PythonPanelWindow(QMainWindow):
                     return
         super().mouseDoubleClickEvent(event)
 
+    def _is_title_drag_child(self, child: Optional[QWidget]) -> bool:
+        return child is None or isinstance(child, QLabel) or child.objectName() == "ToolbarDivider"
+
     def nativeEvent(self, eventType, message):
-        if sys.platform == "win32" and eventType == b"windows_generic_MSG" and not self.isMaximized():
+        if self._win_native_snap and eventType == b"windows_generic_MSG":
             try:
-                from ctypes import wintypes
                 msg = wintypes.MSG.from_address(int(message))
-                if msg.message == 0x0084:  # WM_NCHITTEST
+                hwnd = msg.hWnd
+                user32 = ctypes.windll.user32
+
+                if msg.message == _WM_NCCALCSIZE:
+                    if msg.wParam:
+                        if user32.IsZoomed(hwnd):
+                            params = _NCCALCSIZE_PARAMS.from_address(int(msg.lParam))
+                            try:
+                                dpi = user32.GetDpiForWindow(hwnd)
+                                pad_x = user32.GetSystemMetricsForDpi(_SM_CXSIZEFRAME, dpi) + user32.GetSystemMetricsForDpi(_SM_CXPADDEDBORDER, dpi)
+                                pad_y = user32.GetSystemMetricsForDpi(_SM_CYSIZEFRAME, dpi) + user32.GetSystemMetricsForDpi(_SM_CXPADDEDBORDER, dpi)
+                            except Exception:
+                                pad_x = user32.GetSystemMetrics(_SM_CXSIZEFRAME) + user32.GetSystemMetrics(_SM_CXPADDEDBORDER)
+                                pad_y = user32.GetSystemMetrics(_SM_CYSIZEFRAME) + user32.GetSystemMetrics(_SM_CXPADDEDBORDER)
+                            params.rgrc[0].left += pad_x
+                            params.rgrc[0].top += pad_y
+                            params.rgrc[0].right -= pad_x
+                            params.rgrc[0].bottom -= pad_y
+                        return True, 0
+
+                elif msg.message == _WM_NCHITTEST:
                     x = ctypes.c_short(msg.lParam & 0xFFFF).value
                     y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                    pos = self.mapFromGlobal(QPoint(x, y))
-                    m = self._resize_margin + 10
-                    w, h = self.width(), self.height()
-                    left = pos.x() <= m
-                    right = pos.x() >= w - m
-                    top = pos.y() <= m
-                    bottom = pos.y() >= h - m
-                    if top and left:
-                        return True, 13  # HTTOPLEFT
-                    if top and right:
-                        return True, 14  # HTTOPRIGHT
-                    if bottom and left:
-                        return True, 16  # HTBOTTOMLEFT
-                    if bottom and right:
-                        return True, 17  # HTBOTTOMRIGHT
-                    if left:
-                        return True, 10  # HTLEFT
-                    if right:
-                        return True, 11  # HTRIGHT
-                    if top:
-                        return True, 12  # HTTOP
-                    if bottom:
-                        return True, 15  # HTBOTTOM
+                    win_rect = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(win_rect))
+                    dpr = self.devicePixelRatioF() or 1.0
+
+                    if not user32.IsZoomed(hwnd):
+                        border = max(5, int(round(self._resize_margin * dpr)))
+                        left = x < win_rect.left + border
+                        right = x >= win_rect.right - border
+                        top = y < win_rect.top + border
+                        bottom = y >= win_rect.bottom - border
+                        if top and left:
+                            return True, _HTTOPLEFT
+                        if top and right:
+                            return True, _HTTOPRIGHT
+                        if bottom and left:
+                            return True, _HTBOTTOMLEFT
+                        if bottom and right:
+                            return True, _HTBOTTOMRIGHT
+                        if left:
+                            return True, _HTLEFT
+                        if right:
+                            return True, _HTRIGHT
+                        if top:
+                            return True, _HTTOP
+                        if bottom:
+                            return True, _HTBOTTOM
+
+                    if hasattr(self, "title_bar"):
+                        local_x = int((x - win_rect.left) / dpr)
+                        local_y = int((y - win_rect.top) / dpr)
+                        # Account for maximized NCCALCSIZE inset when mapping into Qt client area
+                        if user32.IsZoomed(hwnd):
+                            try:
+                                dpi = user32.GetDpiForWindow(hwnd)
+                                pad_x = user32.GetSystemMetricsForDpi(_SM_CXSIZEFRAME, dpi) + user32.GetSystemMetricsForDpi(_SM_CXPADDEDBORDER, dpi)
+                                pad_y = user32.GetSystemMetricsForDpi(_SM_CYSIZEFRAME, dpi) + user32.GetSystemMetricsForDpi(_SM_CXPADDEDBORDER, dpi)
+                            except Exception:
+                                pad_x = user32.GetSystemMetrics(_SM_CXSIZEFRAME) + user32.GetSystemMetrics(_SM_CXPADDEDBORDER)
+                                pad_y = user32.GetSystemMetrics(_SM_CYSIZEFRAME) + user32.GetSystemMetrics(_SM_CXPADDEDBORDER)
+                            local_x = int((x - (win_rect.left + pad_x)) / dpr)
+                            local_y = int((y - (win_rect.top + pad_y)) / dpr)
+
+                        local_pt = QPoint(local_x, local_y)
+                        pos_in_bar = self.title_bar.mapFrom(self, local_pt)
+                        if self.title_bar.rect().contains(pos_in_bar):
+                            child = self.title_bar.childAt(pos_in_bar)
+                            if child is self.btn_max:
+                                return True, _HTMAXBUTTON
+                            if self._is_title_drag_child(child):
+                                return True, _HTCAPTION
+
+                elif msg.message == _WM_NCMOUSEMOVE:
+                    if msg.wParam == _HTMAXBUTTON:
+                        self._set_nc_max_hovered(True)
+                        tme = _TRACKMOUSEEVENT(
+                            ctypes.sizeof(_TRACKMOUSEEVENT),
+                            _TME_LEAVE | _TME_NONCLIENT,
+                            hwnd,
+                            0,
+                        )
+                        user32.TrackMouseEvent(ctypes.byref(tme))
+                    else:
+                        self._set_nc_max_hovered(False)
+
+                elif msg.message == _WM_NCMOUSELEAVE:
+                    self._set_nc_max_hovered(False)
+
+                elif msg.message == _WM_NCLBUTTONDOWN:
+                    if msg.wParam == _HTMAXBUTTON:
+                        return True, 0
+
+                elif msg.message == _WM_NCLBUTTONUP:
+                    if msg.wParam == _HTMAXBUTTON:
+                        self._set_nc_max_hovered(False)
+                        self._toggle_maximize()
+                        return True, 0
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)

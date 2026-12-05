@@ -105,7 +105,7 @@ class ProjectSidebar(QWidget):
             self._show_empty_state()
 
     def _build_ui(self):
-        self.setMinimumWidth(210)
+        self.setMinimumWidth(168)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
